@@ -1,0 +1,64 @@
+server:
+  port: 8080
+  servlet:
+    session:
+      timeout: 720m          # 12h（F1.2）
+      cookie:
+        http-only: true
+        same-site: strict    # 反向代理启用 TLS 后请设 secure: true（S8）
+
+spring:
+  application:
+    name: webshell
+  datasource:
+    url: jdbc:h2:file:./data/webshell;MODE=PostgreSQL;AUTO_SERVER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+    properties:
+      hibernate.jdbc.time_zone: UTC
+  jackson:
+    default-property-inclusion: non_null
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+webshell:
+  # 凭据加密主密钥（Base64，32 字节）。生产环境强烈建议通过环境变量 WEBSHELL_MASTER_KEY 注入；
+  # 未设置时首次启动自动生成并保存到 data/master.key（便于开箱即用，README 有说明）。
+  master-key: "${WEBSHELL_MASTER_KEY:}"
+  data-dir: "./data"
+  default-admin:
+    username: admin
+    password: "${WEBSHELL_ADMIN_PASSWORD:admin123}"
+  terminal:
+    idle-timeout-min: 15      # F3.7 终端空闲超时
+    heartbeat-timeout-sec: 60 # F3.5 服务端心跳超时
+    ssh-keepalive-sec: 30
+  target-guard:               # S5 目标地址防护
+    mode: blacklist           # blacklist | whitelist
+    allow-loopback: false     # 仅本机联调时可开启
+    whitelist: []             # whitelist 模式下允许的 CIDR 列表
+    blacklist-extra: []       # blacklist 模式下额外拒绝的 CIDR
+  batch:                      # F6.3 / S13
+    max-hosts: 100
+    concurrency: 10
+    default-timeout-sec: 60
+    max-timeout-sec: 300
+    output-limit-bytes: 1048576
+    per-user-running: 3
+    retention-days: 90
+
+logging:
+  level:
+    root: info
+    org.webshell: debug
+    # 不记录终端内容/凭据（S 系列），sshj 调试时再打开：
+    com.hierynomus.sshj: warn

@@ -1,0 +1,40 @@
+services:
+  webshell:
+    build: .
+    # 已有构建产物时可改为直接挂载 jar：
+    # image: eclipse-temurin:21-jre
+    # working_dir: /app
+    # entrypoint: ["java","-jar","app.jar"]
+    # volumes: ["./target/webshell.jar:/app/app.jar:ro", "./data:/app/data"]
+    container_name: webshell
+    ports:
+      - "127.0.0.1:8080:8080"   # 只绑本机，由前置反代对外
+    environment:
+      # 必填：openssl rand -base64 32 生成，写在本目录 .env 中
+      WEBSHELL_MASTER_KEY: ${WEBSHELL_MASTER_KEY:?请在 .env 中设置 WEBSHELL_MASTER_KEY}
+      WEBSHELL_ADMIN_PASSWORD: ${WEBSHELL_ADMIN_PASSWORD:-admin123}
+      # 反代终结 TLS 后建议开启安全 Cookie：
+      SERVER_SERVLET_SESSION_COOKIE_SECURE: "true"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/actuator/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # 可选：PostgreSQL（默认用 H2 文件库，无需启动此服务）
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["pg"]
+    environment:
+      POSTGRES_DB: webshell
+      POSTGRES_USER: webshell
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?请在 .env 中设置 PG_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  pgdata:

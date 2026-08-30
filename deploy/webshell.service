@@ -1,0 +1,37 @@
+# WebShell systemd 服务单元
+# 安装：
+#   sudo cp deploy/webshell.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now webshell
+[Unit]
+Description=WebShell - Web SSH Terminal
+Documentation=https://localhost:8080
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=webshell
+Group=webshell
+WorkingDirectory=/opt/webshell
+
+# 主密钥：建议放 /etc/webshell/env（root:webshell 0640），
+# 内容形如 WEBSHELL_MASTER_KEY=<openssl rand -base64 32 的输出>
+EnvironmentFile=/etc/webshell/env
+
+ExecStart=/usr/bin/java -Xms128m -Xmx512m -jar /opt/webshell/webshell.jar \
+  --server.port=8080 \
+  --server.servlet.session.cookie.secure=true
+
+Restart=always
+RestartSec=5
+SuccessExitStatus=143
+
+# 基础加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/webshell/data
+
+[Install]
+WantedBy=multi-user.target
