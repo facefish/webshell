@@ -37,6 +37,7 @@ public class UserController {
                 "username", u.getUsername(),
                 "role", u.getRole().name(),
                 "enabled", u.isEnabled(),
+                "totpEnabled", u.isTotpEnabled(),
                 "createdAt", u.getCreatedAt().toString())).toList();
     }
 
@@ -73,6 +74,17 @@ public class UserController {
         }
         userRepo.save(u);
         audit.log(me, "USER_UPDATED", "更新用户 " + u.getUsername());
+        return Map.of("ok", true);
+    }
+
+    /** 重置用户 2FA（F8.5）：用户丢失验证器时的管理端补救；旧"记住设备"Cookie 随开通时间清除而失效 */
+    @PostMapping("/{id}/totp/reset")
+    public Map<String, Object> resetTotp(@PathVariable Long id, Authentication auth) {
+        AppUserDetails me = (AppUserDetails) auth.getPrincipal();
+        UserEntity u = userRepo.findById(id).orElseThrow(() -> new IllegalArgumentException("用户不存在"));
+        TotpController.wipeTotp(u);
+        userRepo.save(u);
+        audit.log(me, "TOTP_RESET", "重置用户 " + u.getUsername() + " 的两步验证");
         return Map.of("ok", true);
     }
 }

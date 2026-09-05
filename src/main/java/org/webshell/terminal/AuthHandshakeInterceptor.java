@@ -36,6 +36,7 @@ public class AuthHandshakeInterceptor implements HandshakeInterceptor {
                 attributes.put("hostId", firstLong(params, "hostId"));
                 attributes.put("cols", firstInt(params, "cols", 100));
                 attributes.put("rows", firstInt(params, "rows", 30));
+                attributes.put("resumeSessionId", firstLong(params, "resumeSessionId")); // F9 恢复暂留会话
                 return true;
             }
         }

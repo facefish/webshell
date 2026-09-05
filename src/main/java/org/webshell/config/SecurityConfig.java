@@ -70,7 +70,7 @@ public class SecurityConfig {
                     .csrfTokenRequestHandler(csrfHandler))
             .addFilterAfter(new CsrfCookieFilter(), org.springframework.security.web.csrf.CsrfFilter.class)
             .authorizeHttpRequests(auth -> auth
-                    .requestMatchers("/api/login", "/api/me").permitAll()
+                    .requestMatchers("/api/login", "/api/login/totp", "/api/me").permitAll()
                     .requestMatchers("/actuator/health", "/actuator/info").permitAll()
                     .requestMatchers("/", "/index.html", "/favicon.svg",
                             "/css/**", "/js/**", "/vendor/**").permitAll()

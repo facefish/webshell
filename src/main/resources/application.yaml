@@ -42,6 +42,7 @@ webshell:
     idle-timeout-min: 15      # F3.7 终端空闲超时
     heartbeat-timeout-sec: 60 # F3.5 服务端心跳超时
     ssh-keepalive-sec: 30
+    park-min: 5               # F9 会话暂留（分钟）：WS 断开后可恢复窗口；0 = 关闭
   target-guard:               # S5 目标地址防护
     mode: blacklist           # blacklist | whitelist
     allow-loopback: false     # 仅本机联调时可开启

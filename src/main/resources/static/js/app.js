@@ -7,6 +7,7 @@ import * as commands from './views/commands.js';
 import * as batch from './views/batch.js';
 import * as audit from './views/audit.js';
 import * as users from './views/users.js';
+import * as settings from './views/settings.js';
 
 const state = { me: null, current: null, views: {} };
 const VIEWS = [
@@ -16,6 +17,7 @@ const VIEWS = [
   { key: 'batch', label: '批量执行', render: batch.render, destroy: batch.destroy },
   { key: 'audit', label: '审计', render: audit.render, destroy: audit.destroy },
   { key: 'users', label: '用户', render: users.render, adminOnly: true },
+  { key: 'settings', label: '设置', render: settings.render, destroy: settings.destroy },
 ];
 
 window.addEventListener('app:unauthorized', () => {
@@ -76,22 +78,55 @@ async function refreshMe() {
   } catch { /* ignore */ }
 }
 
-// ---------- 登录 ----------
+// ---------- 登录（F8：支持 TOTP 两步验证） ----------
+let loginStage = 'password'; // password | totp
+const totpRow = document.getElementById('login-totp-row');
+const rememberRow = document.getElementById('login-remember-row');
+
 document.getElementById('login-form').addEventListener('submit', async e => {
   e.preventDefault();
   const errEl = document.getElementById('login-error');
   errEl.textContent = '';
-  const username = document.getElementById('login-username').value.trim();
-  const password = document.getElementById('login-password').value;
   try {
-    await post('/api/login', { username, password });
+    if (loginStage === 'totp') {
+      await post('/api/login/totp', {
+        code: document.getElementById('login-totp-code').value.trim(),
+        rememberDevice: document.getElementById('login-remember').checked,
+      });
+    } else {
+      const res = await post('/api/login', {
+        username: document.getElementById('login-username').value.trim(),
+        password: document.getElementById('login-password').value,
+      });
+      if (res.totpRequired) {
+        loginStage = 'totp';
+        totpRow.classList.remove('hidden');
+        rememberRow.classList.remove('hidden');
+        const pw = document.getElementById('login-password');
+        pw.value = '';
+        pw.placeholder = '密码已验证';
+        errEl.textContent = '该账号已开启两步验证，请输入验证器动态码';
+        document.getElementById('login-totp-code').focus();
+        return;
+      }
+    }
     const full = await get('/api/me');
     await showApp(full);
     toast('登录成功', 'ok');
   } catch (err) {
     errEl.textContent = err.message || '登录失败';
+    if (err.code === 'TOTP_EXPIRED') resetLoginStage();
   }
 });
+
+function resetLoginStage() {
+  loginStage = 'password';
+  totpRow.classList.add('hidden');
+  rememberRow.classList.add('hidden');
+  document.getElementById('login-totp-code').value = '';
+  document.getElementById('login-password').placeholder = '';
+  document.getElementById('login-username').focus();
+}
 
 // ---------- 登出 ----------
 document.getElementById('btn-logout').addEventListener('click', async () => {

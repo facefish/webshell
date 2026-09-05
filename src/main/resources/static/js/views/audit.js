@@ -30,17 +30,30 @@ export function render(root) {
   const userFilter = el('input', { class: 'inp', placeholder: '按用户过滤…', style: { width: 140 } });
   const hostFilter = el('input', { class: 'inp', placeholder: '按主机过滤…', style: { width: 140 } });
   const refreshBtn = el('button', { class: 'btn btn-sm', onclick: () => load() }, '刷新');
+  // F12.1：审计导出（仅 ADMIN，后端校验）
+  const exportBtn = el('button', {
+    class: 'btn btn-sm',
+    onclick: () => {
+      const type = subTab === 'logs' ? 'logs' : 'sessions';
+      const params = new URLSearchParams({ type });
+      if (type === 'sessions') {
+        if (userFilter.value.trim()) params.set('user', userFilter.value.trim());
+        if (hostFilter.value.trim()) params.set('host', hostFilter.value.trim());
+      }
+      window.open(`/api/audit/export?${params}`);
+    },
+  }, '导出 CSV');
   let page_ = 0;
 
   function renderFilters() {
     const box = document.getElementById('audit-filters');
     box.replaceChildren();
     if (subTab === 'sessions') {
-      box.append(userFilter, hostFilter, refreshBtn);
+      box.append(userFilter, hostFilter, refreshBtn, exportBtn);
       userFilter.oninput = () => { page_ = 0; load(); };
       hostFilter.oninput = () => { page_ = 0; load(); };
     } else {
-      box.append(refreshBtn);
+      box.append(refreshBtn, exportBtn);
     }
   }
 
@@ -62,7 +75,10 @@ export function render(root) {
               el('td', {}, s.hostName),
               el('td', { class: 'mono hint' }, s.clientIp),
               el('td', { class: 'hint' }, fmtTime(s.startedAt)),
-              el('td', { class: 'hint' }, s.endedAt ? fmtTime(s.endedAt) : el('span', { class: 'badge blue' }, '进行中')),
+              el('td', { class: 'hint' }, s.endedAt ? fmtTime(s.endedAt)
+                : (s.state === 'PARKED'
+                  ? el('span', { class: 'badge yellow' }, '暂留中')
+                  : el('span', { class: 'badge blue' }, '进行中'))),
               el('td', {}, s.endReason ? el('span', { class: 'badge gray' }, s.endReason) : '-'),
               el('td', {}, s.recording
                 ? el('button', { class: 'btn btn-sm', onclick: () => openPlayback(s.id, `会话 #${s.id} · ${s.username} · ${s.hostName}`) }, '▶ 回放')

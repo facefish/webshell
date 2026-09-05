@@ -39,6 +39,15 @@ public class TerminalSessionEntity {
     @Column(name = "recording_path", length = 512)
     private String recordingPath;
 
+    // ---------- F9 会话暂留 ----------
+
+    /** ACTIVE | PARKED | CLOSED（带 default：存量表加 NOT NULL 列需要默认值） */
+    @Column(nullable = false, length = 16, columnDefinition = "varchar(16) default 'ACTIVE' not null")
+    private String state = "ACTIVE";
+
+    @Column(name = "parked_until")
+    private Instant parkedUntil;
+
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
     public Long getUserId() { return userId; }
@@ -59,4 +68,8 @@ public class TerminalSessionEntity {
     public void setEndReason(String v) { this.endReason = v; }
     public String getRecordingPath() { return recordingPath; }
     public void setRecordingPath(String v) { this.recordingPath = v; }
+    public String getState() { return state; }
+    public void setState(String v) { this.state = v; }
+    public Instant getParkedUntil() { return parkedUntil; }
+    public void setParkedUntil(Instant v) { this.parkedUntil = v; }
 }

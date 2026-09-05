@@ -51,4 +51,18 @@ class CredentialCipherTest {
         CredentialCipher c2 = new CredentialCipher(props);
         assertEquals("s3cret", c2.unseal(sealed.cipher(), sealed.nonce()).secret());
     }
+
+    @Test
+    void sealBytesRoundtrip(@TempDir Path dir) {
+        // F8：TOTP 密钥等任意字节与凭据共用同一 AES-256-GCM 方案
+        AppProperties props = new AppProperties();
+        props.setDataDir(dir.toString());
+        CredentialCipher cipher = new CredentialCipher(props);
+        byte[] plain = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".getBytes();
+        CredentialCipher.Sealed sealed = cipher.sealBytes(plain);
+        assertArrayEquals(plain, cipher.unsealBytes(sealed.cipher(), sealed.nonce()));
+        byte[] tampered = sealed.cipher().clone();
+        tampered[0] ^= 0x01;
+        assertThrows(Exception.class, () -> cipher.unsealBytes(tampered, sealed.nonce()));
+    }
 }

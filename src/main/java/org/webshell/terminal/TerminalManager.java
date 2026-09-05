@@ -12,6 +12,8 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.AbstractWebSocketHandler;
 import org.webshell.config.AppProperties;
+import org.webshell.domain.HostEntity;
+import org.webshell.domain.TerminalSessionEntity;
 import org.webshell.repo.TerminalSessionRepo;
 import org.webshell.security.AppUserDetails;
 import org.webshell.service.AuditService;
@@ -19,16 +21,17 @@ import org.webshell.service.HostService;
 import org.webshell.ssh.SshConnectionService;
 import org.webshell.ssh.SshErrorCode;
 import org.webshell.ssh.TerminalSshHandle;
-import org.webshell.domain.HostEntity;
-import org.webshell.domain.TerminalSessionEntity;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 终端生命周期管理：建立/关闭、空闲超时（F3.7）、心跳超时（F3.5）、审计与录制（F4/S7）。
+ * v0.3（F9）：WS 异常断开（非显式退出）时暂留 SSH 通道 park-min 分钟，期间可携带
+ * resumeSessionId 重新接入（严格校验属主，S16）；显式 exit 帧 / 暂留到期才真正终止。
  */
 @Component
 public class TerminalManager extends AbstractWebSocketHandler {
@@ -42,7 +45,10 @@ public class TerminalManager extends AbstractWebSocketHandler {
     private final AuditService auditService;
     private final SshConnectionService ssh;
 
+    /** attached 状态的会话（key = wsSessionId） */
     private final Map<String, TerminalSession> active = new ConcurrentHashMap<>();
+    /** 暂留中的会话（key = terminal_sessions.id） */
+    private final Map<Long, TerminalSession> parked = new ConcurrentHashMap<>();
 
     public TerminalManager(AppProperties props, HostService hostService,
                            TerminalSessionRepo sessionRepo, AuditService auditService,
@@ -60,12 +66,21 @@ public class TerminalManager extends AbstractWebSocketHandler {
     public void afterConnectionEstablished(WebSocketSession ws) throws IOException {
         AppUserDetails user = (AppUserDetails) ws.getAttributes().get("user");
         Long hostId = (Long) ws.getAttributes().get("hostId");
+        Long resumeId = (Long) ws.getAttributes().get("resumeSessionId");
         int cols = (int) ws.getAttributes().getOrDefault("cols", 100);
         int rows = (int) ws.getAttributes().getOrDefault("rows", 30);
         String clientIp = (String) ws.getAttributes().get("clientIp");
 
-        if (user == null || hostId == null) {
-            sendErrorAndClose(ws, "FORBIDDEN", "缺少参数或未认证");
+        if (user == null) {
+            sendErrorAndClose(ws, "FORBIDDEN", "未认证");
+            return;
+        }
+        if (resumeId != null) {
+            tryResume(ws, user, resumeId, cols, rows);
+            return;
+        }
+        if (hostId == null) {
+            sendErrorAndClose(ws, "FORBIDDEN", "缺少参数");
             return;
         }
 
@@ -121,7 +136,7 @@ public class TerminalManager extends AbstractWebSocketHandler {
         }
 
         TerminalSession session = new TerminalSession(ws, handle, recorder, entity.getId(),
-                host.getName() + " (" + host.getHostname() + ")");
+                user.getId(), host.getName() + " (" + host.getHostname() + ")");
         active.put(ws.getId(), session);
         session.sendText(Map.of("type", "connected", "sessionId", entity.getId(),
                 "fingerprint", handle.getFingerprint() == null ? "" : handle.getFingerprint(),
@@ -129,6 +144,40 @@ public class TerminalManager extends AbstractWebSocketHandler {
         session.startPumps();
         log.info("终端会话 #{} 开始: user={} host={}{}", entity.getId(), user.getUsername(),
                 host.getName(), recorder != null ? "（录制中）" : "（未录制）");
+    }
+
+    /** F9.3：恢复暂留会话——属主不符/已过期/不存在一律拒绝（S16），不做输出回填 */
+    private void tryResume(WebSocketSession ws, AppUserDetails user, Long sessionId, int cols, int rows) {
+        TerminalSession session = parked.get(sessionId);
+        if (session == null || session.isClosed()) {
+            parked.remove(sessionId);
+            sendErrorAndClose(ws, "SESSION_NOT_RESUMABLE", "暂留会话不存在或已过期");
+            return;
+        }
+        if (!user.getId().equals(session.getUserId())) {
+            auditService.log(user, "SESSION_RESUME_DENIED", "尝试恢复他人的终端会话 #" + sessionId);
+            sendErrorAndClose(ws, "SESSION_NOT_RESUMABLE", "无权恢复该会话");
+            return;
+        }
+        if (parked.remove(sessionId) == null) {
+            sendErrorAndClose(ws, "SESSION_NOT_RESUMABLE", "会话已被其他连接恢复");
+            return;
+        }
+        session.attach(ws);
+        try { session.resize(cols, rows); } catch (Exception ignore) {}
+        active.put(ws.getId(), session);
+        try {
+            sessionRepo.findById(sessionId).ifPresent(e -> {
+                e.setState("ACTIVE");
+                e.setParkedUntil(null);
+                sessionRepo.save(e);
+            });
+        } catch (Exception e) {
+            log.warn("更新暂留会话状态失败: {}", e.getMessage());
+        }
+        session.sendText(Map.of("type", "attached", "sessionId", sessionId,
+                "recording", session.hasRecorder()));
+        log.info("终端会话 #{} 已恢复: user={}", sessionId, user.getUsername());
     }
 
     @Override
@@ -172,28 +221,72 @@ public class TerminalManager extends AbstractWebSocketHandler {
                     clamp(node.path("cols").asInt(100), 10, 1000),
                     clamp(node.path("rows").asInt(30), 4, 500));
             case "ping" -> session.sendText(Map.of("type", "pong"));
+            // F9.4：显式退出（关闭按钮）立即终止，不暂留
+            case "exit" -> closeSession(ws, "CLIENT_CLOSED");
             default -> { }
         }
     }
 
     @Override
     public void afterConnectionClosed(WebSocketSession ws, CloseStatus status) {
-        closeSession(ws, "CLIENT_CLOSED");
+        TerminalSession session = active.remove(ws.getId());
+        if (session == null) return;
+        int parkMin = props.getTerminal().getParkMin();
+        if (parkMin > 0 && !session.isClosed()) {
+            park(session, parkMin);
+        } else {
+            finalizeSession(session, session.isClosed() ? "SSH_CLOSED" : "CLIENT_CLOSED");
+        }
     }
 
     @Override
     public void handleTransportError(WebSocketSession ws, Throwable ex) {
-        closeSession(ws, "TRANSPORT_ERROR");
+        // 仅记录；随后的 afterConnectionClosed 统一走暂留/终止决策
+        log.debug("WS 传输错误: {}", ex.getMessage());
     }
 
-    // ---------- 生命周期 ----------
+    // ---------- 暂留 / 终止 ----------
 
-    private void closeSession(WebSocketSession ws, String reason) {
-        TerminalSession session = active.remove(ws.getId());
-        if (session == null) return;
+    private void park(TerminalSession session, int parkMin) {
+        long until = System.currentTimeMillis() + parkMin * 60_000L;
+        session.setParkedUntilMs(until);
+        session.detach(); // 会向旧连接发送 WS close
+        parked.put(session.getSessionId(), session);
+        try {
+            sessionRepo.findById(session.getSessionId()).ifPresent(e -> {
+                e.setState("PARKED");
+                e.setParkedUntil(Instant.ofEpochMilli(until));
+                sessionRepo.save(e);
+            });
+        } catch (Exception e) {
+            log.warn("记录暂留状态失败: {}", e.getMessage());
+        }
+        log.info("终端会话 #{} 暂留 {} 分钟，等待恢复", session.getSessionId(), parkMin);
+    }
+
+    private void finalizeSession(TerminalSession session, String reason) {
         session.close(reason);
         finishEntity(session.getSessionId(), reason);
         log.info("终端会话 #{} 结束: {}", session.getSessionId(), reason);
+    }
+
+    /** 显式断开路径（exit 帧 / 错误时主动清理） */
+    private void closeSession(WebSocketSession ws, String reason) {
+        TerminalSession session = active.remove(ws.getId());
+        if (session == null) return;
+        finalizeSession(session, reason);
+    }
+
+    /** F9：终止一个暂留中的会话（属主或 ADMIN） */
+    public boolean closeParked(long sessionId, AppUserDetails user) {
+        TerminalSession session = parked.get(sessionId);
+        if (session == null) return false;
+        if (!user.getId().equals(session.getUserId()) && !user.isAdmin()) {
+            throw new IllegalArgumentException("无权操作该会话");
+        }
+        parked.remove(sessionId);
+        finalizeSession(session, "CLIENT_CLOSED");
+        return true;
     }
 
     private void finishEntity(Long id, String reason) {
@@ -201,6 +294,8 @@ public class TerminalManager extends AbstractWebSocketHandler {
             sessionRepo.findById(id).ifPresent(e -> {
                 e.setEndedAt(java.time.Instant.now());
                 e.setEndReason(reason);
+                e.setState("CLOSED");
+                e.setParkedUntil(null);
                 sessionRepo.save(e);
             });
         } catch (Exception e) {
@@ -224,7 +319,7 @@ public class TerminalManager extends AbstractWebSocketHandler {
         return Math.max(min, Math.min(max, v));
     }
 
-    // ---------- 定时巡检：空闲超时 + 心跳超时（F3.5/F3.7） ----------
+    // ---------- 定时巡检：空闲超时 + 心跳超时（F3.5/F3.7）+ 暂留到期（F9） ----------
 
     @Scheduled(fixedDelay = 15000)
     public void sweepTimeouts() {
@@ -244,13 +339,32 @@ public class TerminalManager extends AbstractWebSocketHandler {
                 closeSessionById(wsId, "IDLE_TIMEOUT");
             }
         });
+        // 暂留中的会话：暂留 TTL 与空闲超时都生效（TTL 是硬上限）；心跳是 WS 概念，暂留期间不适用
+        parked.forEach((id, session) -> {
+            if (session.isClosed()) {
+                removeParked(id, "SSH_CLOSED");
+                return;
+            }
+            if (now > session.getParkedUntilMs()) {
+                removeParked(id, "PARK_EXPIRED");
+                return;
+            }
+            if (now - session.getLastActivity() > idleMs) {
+                removeParked(id, "IDLE_TIMEOUT");
+            }
+        });
     }
 
     private void closeSessionById(String wsId, String reason) {
         TerminalSession session = active.remove(wsId);
         if (session == null) return;
-        session.close(reason);
-        finishEntity(session.getSessionId(), reason);
+        finalizeSession(session, reason);
+    }
+
+    private void removeParked(Long id, String reason) {
+        TerminalSession session = parked.remove(id);
+        if (session == null) return;
+        finalizeSession(session, reason);
     }
 
     /** 应用关闭时断开全部终端（资源成对释放，见 NFR） */
@@ -261,5 +375,10 @@ public class TerminalManager extends AbstractWebSocketHandler {
             finishEntity(s.getSessionId(), "SERVER_SHUTDOWN");
         });
         active.clear();
+        parked.forEach((id, s) -> {
+            s.close("SERVER_SHUTDOWN");
+            finishEntity(s.getSessionId(), "SERVER_SHUTDOWN");
+        });
+        parked.clear();
     }
 }

@@ -1,6 +1,6 @@
 // 用户管理视图（仅 ADMIN）
 import { get, post, put } from '../api.js';
-import { el, toast, modal, fmtTime } from '../ui.js';
+import { el, toast, modal, fmtTime, confirmDialog } from '../ui.js';
 
 export function render(root, api) {
   const tableWrap = el('div', { class: 'tbl-wrap' });
@@ -18,15 +18,31 @@ export function render(root, api) {
   async function reload() {
     const users = await get('/api/users');
     tableWrap.replaceChildren(el('table', { class: 'tbl' },
-      el('thead', {}, el('tr', {}, ['用户名', '角色', '状态', '创建时间', '操作'].map(t => el('th', {}, t)))),
+      el('thead', {}, el('tr', {}, ['用户名', '角色', '状态', '2FA', '创建时间', '操作'].map(t => el('th', {}, t)))),
       el('tbody', {},
         users.map(u => el('tr', {},
           el('td', {}, el('b', {}, u.username), u.username === api.me.username ? el('span', { class: 'badge blue', style: { marginLeft: 6 } }, '当前') : null),
           el('td', {}, el('span', { class: `badge ${u.role === 'ADMIN' ? 'purple' : 'gray'}` }, u.role === 'ADMIN' ? '管理员' : '用户')),
           el('td', {}, el('span', { class: `badge ${u.enabled ? 'green' : 'red'}` }, u.enabled ? '启用' : '停用')),
+          el('td', {}, u.totpEnabled
+            ? el('span', { class: 'badge green' }, '已开启')
+            : el('span', { class: 'badge gray' }, '未开启')),
           el('td', { class: 'hint' }, fmtTime(u.createdAt)),
           el('td', {},
             el('button', { class: 'btn btn-sm', onclick: () => openEdit(u) }, '编辑'),
+            u.totpEnabled ? el('button', {
+              class: 'btn btn-sm', style: { marginLeft: 6 },
+              onclick: async () => {
+                const ok = await confirmDialog('重置两步验证',
+                  `确定重置 ${u.username} 的两步验证？其已保存的恢复码将全部失效。`, true);
+                if (!ok) return;
+                try {
+                  await post(`/api/users/${u.id}/totp/reset`);
+                  toast('已重置该用户的两步验证', 'ok');
+                  reload();
+                } catch (e) { toast(e.message, 'err'); }
+              },
+            }, '重置2FA') : null,
             u.username !== api.me.username ? el('button', {
               class: `btn btn-sm ${u.enabled ? 'btn-danger' : ''}`, style: { marginLeft: 6 },
               onclick: async () => {

@@ -26,6 +26,8 @@ public class AppProperties {
         private int idleTimeoutMin = 15;
         private int heartbeatTimeoutSec = 60;
         private int sshKeepaliveSec = 30;
+        /** F9 会话暂留时长（分钟）：WS 异常断开后服务端保留 SSH 通道供恢复；0 = 关闭 */
+        private int parkMin = 5;
 
         public int getIdleTimeoutMin() { return idleTimeoutMin; }
         public void setIdleTimeoutMin(int v) { this.idleTimeoutMin = v; }
@@ -33,6 +35,8 @@ public class AppProperties {
         public void setHeartbeatTimeoutSec(int v) { this.heartbeatTimeoutSec = v; }
         public int getSshKeepaliveSec() { return sshKeepaliveSec; }
         public void setSshKeepaliveSec(int v) { this.sshKeepaliveSec = v; }
+        public int getParkMin() { return parkMin; }
+        public void setParkMin(int v) { this.parkMin = v; }
     }
 
     public static class TargetGuard {

@@ -1,8 +1,9 @@
 // 终端视图：主机卡片 + 多标签 xterm + WS 透传 + 命令快捷面板（F3/F5.3）
+// v0.3：会话暂留与恢复（F9）、搜索（F14.1）、OSC 52 剪贴板（F14.2）、连接信息条（F14.3）
 import { get, post } from '../api.js';
-import { el, toast, modal, esc } from '../ui.js';
+import { el, toast, modal, esc, fmtTime } from '../ui.js';
 
-const tabs = new Map(); // key -> {hostId, name, term, fit, ws, pane, overlay, pingTimer, ro, closed}
+const tabs = new Map(); // key -> {hostId, name, term, fit, ws, pane, overlay, pingTimer, ro, closed, ...}
 let activeKey = null;
 let root = null;
 let cmdList = [];
@@ -17,6 +18,7 @@ const ERROR_TEXT = {
   KEY_INVALID: '私钥无法解析或 passphrase 错误',
   HOST_NOT_FOUND: '主机不存在',
   FORBIDDEN: '无权访问该主机',
+  SESSION_NOT_RESUMABLE: '暂留会话已过期或不可恢复',
 };
 
 export function render(rootEl, api) {
@@ -30,6 +32,7 @@ export function render(rootEl, api) {
 }
 
 export function destroy() {
+  // 切换视图/离开页面：不发送 exit，服务端将暂留会话（F9）
   for (const [, t] of tabs) closeTab(t, true);
   tabs.clear();
   activeKey = null;
@@ -199,12 +202,48 @@ function buildMain() {
   return main;
 }
 
-function openTerminal(host) {
+async function openTerminal(host) {
   for (const [k, t] of tabs) {
     if (t.hostId === host.id) { activateTab(k); return; }
   }
+  // F9.3：有可恢复的暂留会话时先询问
+  let resumeId = null;
+  try {
+    const data = await get('/api/sessions/parked');
+    const mine = (data.items || []).filter(s => s.hostId === host.id);
+    if (mine.length) resumeId = await askResume(mine[0], host);
+  } catch { /* 查询失败按新会话处理 */ }
+  if (resumeId === undefined) return; // modal 异常关闭
+  createTab(host, resumeId);
+}
+
+function askResume(parked, host) {
+  return new Promise(resolve => {
+    let decided = false; // m.close() 会触发 onClose，避免覆盖按钮的选择
+    const decide = v => { if (!decided) { decided = true; resolve(v); } };
+    const m = modal({
+      title: '发现可恢复的会话',
+      body: el('div', {},
+        el('p', { style: { margin: '0 0 6px' } },
+          `主机「${esc(host.name)}」有一个暂留中的会话（开始于 ${fmtTime(parked.startedAt)}）。`),
+        el('p', { class: 'hint', style: { margin: 0 } },
+          '恢复可继续远端现场；恢复后的完整输出（含断开期间）可在审计页回放。')),
+      footer: [
+        el('button', { class: 'btn', onclick: () => { decide(null); m.close(); } }, '新建会话'),
+        el('button', { class: 'btn btn-primary', onclick: () => { decide(parked.id); m.close(); } }, '恢复会话'),
+      ],
+      onClose: () => decide(null),
+    });
+  });
+}
+
+function createTab(host, resumeId) {
   const key = `h${host.id}-${Date.now()}`;
   const pane = el('div', { class: 'term-pane', style: { display: 'none' } });
+  const toolbar = buildToolbar();
+  const infobar = el('div', { class: 'term-info hidden' });
+  const termHost = el('div', { class: 'term-host' });
+  pane.append(toolbar, infobar, termHost);
   const area = document.getElementById('term-area');
   area.replaceChildren(pane);
 
@@ -219,10 +258,16 @@ function openTerminal(host) {
   const fit = new window.FitAddon.FitAddon();
   term.loadAddon(fit);
   term.loadAddon(new window.WebLinksAddon.WebLinksAddon());
-  term.open(pane);
+  const search = new window.SearchAddon.SearchAddon();
+  term.loadAddon(search);
+  term.open(termHost);
   try { fit.fit(); } catch { /* */ }
 
-  const tab = { key, hostId: host.id, name: host.name, term, fit, pane, ws: null, pingTimer: null, ro: null, closed: false };
+  const tab = {
+    key, hostId: host.id, name: host.name, host, term, fit, search, pane, toolbar, infobar,
+    ws: null, pingTimer: null, ro: null, closed: false,
+    sessionId: null, recording: false, connectedAt: 0, infoTimer: null,
+  };
   tabs.set(key, tab);
   renderTabBar(key);
   activateTab(key);
@@ -239,20 +284,116 @@ function openTerminal(host) {
       }
     }, 200);
   });
-  tab.ro.observe(pane);
+  tab.ro.observe(termHost);
 
   term.onData(d => {
     if (tab.ws && tab.ws.readyState === 1) tab.ws.send(new TextEncoder().encode(d));
   });
 
-  connectWs(tab, host);
+  // F14.1：Ctrl+F 唤起搜索
+  term.attachCustomKeyEventHandler(e => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.type === 'keydown'
+        && e.key.toLowerCase() === 'f') {
+      toggleSearch(tab, true);
+      return false;
+    }
+    return true;
+  });
+
+  // F14.2：OSC 52（默认关闭，设置页开启；确认后写剪贴板，只写不读）
+  if (term.parser && term.parser.registerOscHandler) {
+    term.parser.registerOscHandler(52, data => {
+      if (localStorage.getItem('webshell-osc52') !== '1') return true;
+      const i = data.indexOf(';');
+      const b64 = i >= 0 ? data.slice(i + 1) : data;
+      if (!b64 || b64 === '?') return true; // 剪贴板读取请求一律忽略
+      try {
+        const text = new TextDecoder().decode(Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)));
+        offerCopy(text);
+      } catch { /* 非法 base64 */ }
+      return true;
+    });
+  }
+
+  connectWs(tab, host, resumeId);
 }
 
-function connectWs(tab, host) {
-  showOverlay(tab, '连接中…', null);
+// ---------- F14.1 搜索工具条 ----------
+function buildToolbar() {
+  const input = el('input', {
+    class: 'inp inp-sm', placeholder: '搜索终端内容…',
+    style: { width: '200px', display: 'none' },
+    oninput: () => doSearch(false),
+    onkeydown: e => {
+      if (e.key === 'Enter') { e.preventDefault(); doSearch(e.shiftKey); }
+      if (e.key === 'Escape') { e.preventDefault(); toggleSearch(activeTab(), false); }
+    },
+  });
+  const bar = el('div', { class: 'term-toolbar', style: { display: 'none' } },
+    input,
+    el('button', { class: 'btn btn-sm', title: '上一个（Shift+Enter）', onclick: () => doSearch(true) }, '↑'),
+    el('button', { class: 'btn btn-sm', title: '下一个（Enter）', onclick: () => doSearch(false) }, '↓'),
+    el('button', {
+      class: 'btn btn-sm', title: '关闭（Esc）',
+      onclick: () => toggleSearch(activeTab(), false),
+    }, '×'),
+  );
+  bar._input = input;
+  return bar;
+}
+
+function activeTab() { return activeKey ? tabs.get(activeKey) : null; }
+
+function toggleSearch(tab, show) {
+  if (!tab) return;
+  tab.toolbar.style.display = show ? '' : 'none';
+  if (show) {
+    tab.toolbar._input.focus();
+  } else {
+    try { tab.search.clearDecorations(); } catch { /* */ }
+    tab.term.focus();
+  }
+}
+
+function doSearch(previous) {
+  const tab = activeTab();
+  if (!tab) return;
+  const q = tab.toolbar._input.value;
+  try {
+    if (!q) { tab.search.clearDecorations(); return; }
+    if (previous) tab.search.findPrevious(q);
+    else tab.search.findNext(q);
+  } catch { /* addon 未就绪 */ }
+}
+
+// ---------- F14.2 OSC 52：确认后写剪贴板 ----------
+function offerCopy(text) {
+  const offer = el('div', { class: 'clip-offer' },
+    el('span', {}, `远端请求复制 ${text.length} 个字符到剪贴板`),
+    el('button', {
+      class: 'btn btn-sm btn-primary',
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          toast('已复制到剪贴板', 'ok');
+        } catch { toast('浏览器拒绝了剪贴板访问', 'err'); }
+        offer.remove();
+      },
+    }, '允许复制'),
+    el('button', { class: 'btn btn-sm', onclick: () => offer.remove() }, '忽略'),
+  );
+  document.getElementById('toast-root').append(offer);
+  setTimeout(() => offer.remove(), 15000);
+}
+
+// ---------- 连接（F9：支持恢复暂留会话） ----------
+function connectWs(tab, host, resumeId) {
+  showOverlay(tab, resumeId ? '恢复连接中…' : '连接中…', null);
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const cols = tab.term.cols || 100, rows = tab.term.rows || 30;
-  const ws = new WebSocket(`${proto}//${location.host}/ws/terminal?hostId=${host.id}&cols=${cols}&rows=${rows}`);
+  let url = `${proto}//${location.host}/ws/terminal?hostId=${host.id}&cols=${cols}&rows=${rows}`;
+  if (resumeId) url += `&resumeSessionId=${resumeId}`;
+  const ws = new WebSocket(url);
   tab.ws = ws;
   tab.closed = false;
   ws.binaryType = 'arraybuffer';
@@ -262,20 +403,30 @@ function connectWs(tab, host) {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === 'connected') {
+        markConnected(tab, msg.sessionId, msg.recording);
         hideOverlay(tab);
         tab.term.focus();
         tab.term.writeln(`\x1b[90m── 已连接 ${host.sshUsername}@${host.hostname}:${host.port} · 指纹 ${msg.fingerprint || '?'} · ${msg.recording ? '会话录制中' : '本主机未开启录制'} ──\x1b[0m`);
+      } else if (msg.type === 'attached') {
+        // F9.3：暂留会话已恢复（不做输出回填）
+        markConnected(tab, msg.sessionId, msg.recording);
+        hideOverlay(tab);
+        tab.term.focus();
+        tab.term.writeln(`\x1b[90m── 会话已恢复；断开期间的输出请在「审计」页回放查看 ──\x1b[0m`);
       } else if (msg.type === 'error') {
         const text = ERROR_TEXT[msg.code] || msg.message || msg.code;
-        showOverlay(tab, `连接失败：${text}`, true);
+        showOverlay(tab, `连接失败：${text}`, tab.sessionId ? 'resume' : true);
       } else if (msg.type === 'closed') {
         tab.closed = true;
+        stopInfo(tab);
         const reasonText = {
           IDLE_TIMEOUT: '空闲超时，会话已自动断开',
           HEARTBEAT_TIMEOUT: '心跳超时，连接已断开',
           SERVER_SHUTDOWN: '服务已重启，连接断开',
           SSH_CLOSED: '远端 shell 已退出',
           SSH_ERROR: 'SSH 通道错误',
+          PARK_EXPIRED: '暂留超时，会话已关闭',
+          CLIENT_CLOSED: '会话已关闭',
         }[msg.reason] || msg.reason || '连接已关闭';
         showOverlay(tab, reasonText, true);
       }
@@ -285,11 +436,13 @@ function connectWs(tab, host) {
   };
 
   ws.onclose = () => {
-    if (!tab.closed) {
-      tab.closed = true;
-      showOverlay(tab, '连接已断开', true);
-    }
     if (tab.pingTimer) { clearInterval(tab.pingTimer); tab.pingTimer = null; }
+    if (!tab.closed) {
+      // F9：异常断开（网络/刷新/切页）——服务端已暂留，可恢复
+      tab.closed = true;
+      stopInfo(tab);
+      showOverlay(tab, '连接已断开。会话已在服务端暂留（默认 5 分钟内可恢复）', 'resume');
+    }
   };
   ws.onerror = () => { /* onclose 会跟随 */ };
 
@@ -298,19 +451,66 @@ function connectWs(tab, host) {
   }, 30000);
 }
 
-function showOverlay(tab, text, reconnectable) {
+function markConnected(tab, sessionId, recording) {
+  tab.sessionId = sessionId;
+  tab.recording = !!recording;
+  tab.connectedAt = Date.now();
+  startInfo(tab);
+}
+
+// ---------- F14.3 信息条 ----------
+function startInfo(tab) {
+  stopInfo(tab);
+  tab.infobar.classList.remove('hidden');
+  const fmt = ms => {
+    const s = Math.floor(ms / 1000);
+    const p = n => String(n).padStart(2, '0');
+    return `${Math.floor(s / 3600) ? Math.floor(s / 3600) + 'h' : ''}${p(Math.floor(s / 60) % 60)}m${p(s % 60)}s`;
+  };
+  const render = () => {
+    const h = tab.host;
+    tab.infobar.replaceChildren(
+      el('span', { class: 'mono' }, `${h.sshUsername}@${h.hostname}:${h.port}`),
+      el('span', {}, `已连接 ${fmt(Date.now() - tab.connectedAt)}`),
+      el('span', { class: tab.recording ? 'rec-on' : '' },
+        tab.recording ? '● 会话录制中' : '○ 未开启录制'),
+    );
+  };
+  render();
+  tab.infoTimer = setInterval(render, 1000);
+}
+
+function stopInfo(tab) {
+  if (tab.infoTimer) { clearInterval(tab.infoTimer); tab.infoTimer = null; }
+}
+
+function showOverlay(tab, text, mode) {
   hideOverlay(tab);
-  const overlay = el('div', { class: 'overlay' },
-    el('div', { class: 'msg' }, text),
-    reconnectable ? el('button', {
+  let action = null;
+  if (mode === 'resume') {
+    action = el('div', { style: { display: 'flex', gap: '8px' } },
+      el('button', {
+        class: 'btn btn-primary',
+        onclick: () => connectWs(tab, tab.host, tab.sessionId),
+      }, '恢复会话'),
+      el('button', {
+        class: 'btn',
+        onclick: () => { tab.term.reset(); connectWs(tab, tab.host, null); },
+      }, '新建会话'),
+    );
+  } else if (mode === true) {
+    action = el('button', {
       class: 'btn btn-primary',
       onclick: () => {
         const hosts = JSON.parse(root.dataset.hosts || '[]');
         const host = hosts.find(h => h.id === tab.hostId);
-        if (host) { tab.term.reset(); connectWs(tab, host); }
+        if (host) { tab.term.reset(); connectWs(tab, host, null); }
       },
-    }, '重新连接') : null,
-  );
+    }, '重新连接');
+  }
+  const overlay = el('div', { class: 'overlay' },
+    el('div', { class: 'msg' }, text),
+    action);
   tab.overlay = overlay;
   tab.pane.append(overlay);
 }
@@ -357,7 +557,12 @@ function activateTab(key) {
 }
 
 function closeTab(tab, silent) {
+  // F9.4：用户点 × 显式关闭 → 通知服务端立即终止（不暂留）；silent = 视图销毁 → 断开即暂留
+  if (!silent && tab.ws && tab.ws.readyState === 1) {
+    try { tab.ws.send(JSON.stringify({ type: 'exit' })); } catch { /* */ }
+  }
   if (tab.pingTimer) clearInterval(tab.pingTimer);
+  stopInfo(tab);
   if (tab.ro) tab.ro.disconnect();
   if (tab.ws) { try { tab.ws.close(); } catch { /* */ } }
   tab.term.dispose();

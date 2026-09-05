@@ -237,3 +237,41 @@ pre.out {
 .page { height: 100%; overflow: auto; padding: 16px; }
 .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .toolbar .spacer { flex: 1; }
+
+/* ---------- v0.3：终端工具条/信息条/剪贴板确认/设置页（F8/F9/F14） ---------- */
+.term-pane { display: flex; flex-direction: column; gap: 4px; }
+.term-host { flex: 1; min-height: 0; position: relative; }
+.term-host .xterm { height: 100%; }
+.term-toolbar {
+  display: flex; gap: 6px; align-items: center; padding: 4px 6px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+}
+.term-toolbar input { width: 220px; }
+.inp-sm { padding: 4px 8px; font-size: 12.5px; }
+.term-info {
+  display: flex; gap: 16px; align-items: center; padding: 3px 10px;
+  font-size: 11.5px; color: var(--muted);
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+}
+.term-info .rec-on { color: var(--red); }
+.clip-offer {
+  display: flex; gap: 10px; align-items: center; padding: 8px 12px; margin-bottom: 8px;
+  background: var(--panel-2); border: 1px solid var(--accent-dim); border-radius: 8px;
+  font-size: 12.5px; color: var(--text);
+}
+.settings-page { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.settings-sec { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+.settings-sec h3 { margin: 0 0 10px; font-size: 14px; }
+.settings-sec .row { display: flex; gap: 10px; align-items: center; margin: 8px 0; flex-wrap: wrap; }
+.settings-sec .spacer { flex: 1; }
+.parked-row { border-bottom: 1px dashed var(--border); padding-bottom: 6px; }
+.mono-secret {
+  font-family: var(--mono); word-break: break-all; background: #0b0f14;
+  padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); font-size: 12px;
+}
+.recovery-grid {
+  display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; font-size: 13px;
+}
+.qr-box { background: #fff; padding: 10px; border-radius: 8px; line-height: 0; }
+.qr-box svg { width: 160px; height: 160px; }
+.login-remember { display: flex; gap: 6px; align-items: center; cursor: pointer; font-size: 12.5px; }

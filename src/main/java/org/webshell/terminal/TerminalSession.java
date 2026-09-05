@@ -16,37 +16,70 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** 单个终端会话：WS ↔ SSH 双向泵 + 录制 + 活动/心跳时间戳。 */
+/**
+ * 单个终端会话：WS ↔ SSH 双向泵 + 录制 + 活动/心跳时间戳。
+ * v0.3（F9）：WS 可与 SSH 通道解耦——detach 后转入暂留（PARKED），输出持续写入录制文件但不发往
+ * 客户端（不做回填，回放文件即完整真相）；attach 将新 WS 重新绑定到本会话。
+ */
 public final class TerminalSession {
 
     private static final Logger log = LoggerFactory.getLogger(TerminalSession.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
-    private final WebSocketSession ws;
+    private final Long sessionId;        // terminal_sessions.id
+    private final Long userId;           // 属主：恢复时严格校验（S16）
+    private final String hostLabel;
     private final TerminalSshHandle ssh;
     private final CastRecorder recorder; // 可为 null（主机关闭录制）
-    private final Long sessionId;        // terminal_sessions.id
-    private final String hostLabel;
 
+    private volatile WebSocketSession ws; // 暂留期间为 null
     private final AtomicBoolean closed = new AtomicBoolean(false);
     /** 最近一次输入/输出（任意方向）——空闲超时依据（F3.7） */
     private final AtomicLong lastActivity = new AtomicLong(System.currentTimeMillis());
-    /** 最近一次收到客户端任意帧——心跳超时依据（F3.5） */
+    /** 最近一次收到客户端任意帧——心跳超时依据（F3.5），仅 attached 时有意义 */
     private final AtomicLong lastWsFrame = new AtomicLong(System.currentTimeMillis());
+    /** 暂留截止时间戳（毫秒），0 = 未暂留 */
+    private volatile long parkedUntilMs = 0;
 
     TerminalSession(WebSocketSession ws, TerminalSshHandle ssh, CastRecorder recorder,
-                    Long sessionId, String hostLabel) {
+                    Long sessionId, Long userId, String hostLabel) {
         this.ws = ws;
         this.ssh = ssh;
         this.recorder = recorder;
         this.sessionId = sessionId;
+        this.userId = userId;
         this.hostLabel = hostLabel;
     }
 
     public Long getSessionId() { return sessionId; }
+    public Long getUserId() { return userId; }
     public String getHostLabel() { return hostLabel; }
     public long getLastActivity() { return lastActivity.get(); }
     public long getLastWsFrame() { return lastWsFrame.get(); }
+    public long getParkedUntilMs() { return parkedUntilMs; }
+    public void setParkedUntilMs(long v) { this.parkedUntilMs = v; }
+
+    public boolean isAttached() {
+        WebSocketSession w = ws;
+        return w != null && w.isOpen();
+    }
+
+    boolean hasRecorder() { return recorder != null; }
+
+    /** 解绑当前 WS（进入暂留），SSH 通道与录制器保持运行 */
+    void detach() {
+        WebSocketSession w = ws;
+        ws = null;
+        if (w != null) {
+            try { w.close(CloseStatus.NORMAL); } catch (Exception ignore) {}
+        }
+    }
+
+    /** 重新绑定新 WS 连接（恢复） */
+    void attach(WebSocketSession newWs) {
+        this.ws = newWs;
+        this.lastWsFrame.set(System.currentTimeMillis());
+    }
 
     /** 启动远端输出 → WS 的两个泵（stdout/stderr），虚拟线程 */
     void startPumps() {
@@ -61,8 +94,15 @@ public final class TerminalSession {
             while (!closed.get() && (n = in.read(buf)) != -1) {
                 byte[] chunk = java.util.Arrays.copyOf(buf, n);
                 if (recorder != null) recorder.writeOutput(new String(chunk, StandardCharsets.UTF_8));
-                synchronized (ws) {
-                    if (ws.isOpen()) ws.sendMessage(new BinaryMessage(chunk));
+                WebSocketSession w = ws;
+                if (w != null) {
+                    try {
+                        synchronized (w) {
+                            if (w.isOpen()) w.sendMessage(new BinaryMessage(chunk));
+                        }
+                    } catch (Exception e) {
+                        log.debug("[{}] 输出帧发送失败（WS 可能刚断开）: {}", hostLabel, e.getMessage());
+                    }
                 }
                 lastActivity.set(System.currentTimeMillis());
             }
@@ -94,9 +134,11 @@ public final class TerminalSession {
     }
 
     void sendText(Object payload) {
+        WebSocketSession w = ws;
+        if (w == null) return;
         try {
-            synchronized (ws) {
-                if (ws.isOpen()) ws.sendMessage(new TextMessage(MAPPER.writeValueAsString(payload)));
+            synchronized (w) {
+                if (w.isOpen()) w.sendMessage(new TextMessage(MAPPER.writeValueAsString(payload)));
             }
         } catch (Exception e) {
             log.warn("发送 WS 控制帧失败: {}", e.getMessage());
@@ -110,13 +152,17 @@ public final class TerminalSession {
         if (!closed.compareAndSet(false, true)) return;
         try { ssh.close(); } catch (Exception ignore) {}
         if (recorder != null) recorder.close();
-        try {
-            synchronized (ws) {
-                if (ws.isOpen()) {
-                    sendText(java.util.Map.of("type", "closed", "reason", reason));
-                    ws.close(CloseStatus.NORMAL);
+        WebSocketSession w = ws;
+        if (w != null) {
+            try {
+                synchronized (w) {
+                    if (w.isOpen()) {
+                        w.sendMessage(new TextMessage(MAPPER.writeValueAsString(
+                                java.util.Map.of("type", "closed", "reason", reason))));
+                        w.close(CloseStatus.NORMAL);
+                    }
                 }
-            }
-        } catch (Exception ignore) {}
+            } catch (Exception ignore) {}
+        }
     }
 }

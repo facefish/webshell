@@ -65,25 +65,48 @@ public class CredentialCipher {
 
     public Sealed seal(CredentialRecord record) {
         try {
-            byte[] plain = mapper.writeValueAsBytes(record);
+            return sealBytes(mapper.writeValueAsBytes(record));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("凭据序列化失败", e);
+        }
+    }
+
+    public CredentialRecord unseal(byte[] cipherBytes, byte[] nonce) {
+        try {
+            return mapper.readValue(unsealBytes(cipherBytes, nonce), CredentialRecord.class);
+        } catch (Exception e) {
+            throw new IllegalStateException("凭据解密失败（主密钥是否变更？）", e);
+        }
+    }
+
+    /** 任意字节的对称加密封装——TOTP 密钥等敏感数据与凭据共用同一方案（S3/S14） */
+    public Sealed sealBytes(byte[] plain) {
+        try {
             byte[] nonce = new byte[NONCE_BYTES];
             random.nextBytes(nonce);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, nonce));
             return new Sealed(cipher.doFinal(plain), nonce);
         } catch (Exception e) {
-            throw new IllegalStateException("凭据加密失败", e);
+            throw new IllegalStateException("加密失败", e);
         }
     }
 
-    public CredentialRecord unseal(byte[] cipherBytes, byte[] nonce) {
+    public byte[] unsealBytes(byte[] cipherBytes, byte[] nonce) {
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, nonce));
-            byte[] plain = cipher.doFinal(cipherBytes);
-            return mapper.readValue(plain, CredentialRecord.class);
+            return cipher.doFinal(cipherBytes);
         } catch (Exception e) {
-            throw new IllegalStateException("凭据解密失败（主密钥是否变更？）", e);
+            throw new IllegalStateException("解密失败（主密钥是否变更？）", e);
         }
+    }
+
+    /**
+     * 主密钥原始字节，仅供进程内派生用途（如"记住此设备"Cookie 的 HMAC 签名，F8.3）。
+     * 严禁写入日志或任何响应。
+     */
+    public byte[] masterKeyBytes() {
+        return key.getEncoded();
     }
 }
