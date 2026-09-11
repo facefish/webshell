@@ -9,6 +9,7 @@ import org.apache.sshd.server.ExitCallback;
 import org.apache.sshd.server.keyprovider.SimpleGeneratorHostKeyProvider;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.webshell.config.AppProperties;
 import org.webshell.crypto.CredentialCipher;
@@ -37,7 +38,7 @@ class SshConnectionServiceIT {
     private static int port;
     private static AppProperties props;
     private static CredentialCipher cipher;
-    private static SshConnectionService service;
+    private SshConnectionService service;
     private static Path keyFile;
 
     @BeforeAll
@@ -92,7 +93,15 @@ class SshConnectionServiceIT {
         props.setDataDir(Files.createTempDirectory("webshell-data").toString());
         props.getTargetGuard().setAllowLoopback(true); // 测试连接 127.0.0.1
         cipher = new CredentialCipher(props);
-        service = new SshConnectionService(props, new AddressGuard(props));
+    }
+
+    /**
+     * 本 IT 验证的是"新建连接"层语义（TOFU/指纹/认证映射），v0.4 起每个用例用独立池，
+     * 避免前一用例归还的连接被复用而跳过 connect()；复用行为由 SshConnectionPoolTest 覆盖。
+     */
+    @BeforeEach
+    void freshService() {
+        service = new SshConnectionService(props, new AddressGuard(props), new SshConnectionPool(props));
     }
 
     @AfterAll
@@ -178,6 +187,38 @@ class SshConnectionServiceIT {
         ExecResult r = service.exec(h, cred(h), "block", 2, 1024 * 1024, null);
         assertTrue(r.timedOut());
         assertNull(r.exitCode());
+    }
+
+    /** v0.5.2：对端接受 TCP 但在 banner 阶段停滞时，握手整体超时应生效（而非无限挂起） */
+    @Test
+    void handshakeTimeoutOnStalledServer() throws Exception {
+        try (java.net.ServerSocket stalled = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            Thread acceptor = Thread.ofVirtual().start(() -> {
+                while (!stalled.isClosed()) {
+                    try { java.net.Socket s = stalled.accept(); // 收下 TCP 但永不发 banner
+                    } catch (Exception ignore) { return; }
+                }
+            });
+            try {
+                AppProperties p = new AppProperties();
+                p.setDataDir(props.getDataDir());
+                p.getTargetGuard().setAllowLoopback(true);
+                p.getSsh().setHandshakeTimeoutSec(2);
+                SshConnectionService svc = new SshConnectionService(p, new AddressGuard(p), new SshConnectionPool(p));
+
+                HostEntity h = host("test", "pw", null);
+                h.setPort(stalled.getLocalPort());
+                long start = System.currentTimeMillis();
+                SshErrorCode.SshException e = assertThrows(SshErrorCode.SshException.class,
+                        () -> svc.exec(h, cred(h), "echo hi", 10, 65536, null));
+                assertEquals(SshErrorCode.HOST_UNREACHABLE, e.getCode());
+                long elapsed = System.currentTimeMillis() - start;
+                assertTrue(elapsed < 15_000, "应在握手超时内失败（实际 " + elapsed + "ms），而不是无限挂起");
+            } finally {
+                stalled.close();
+                acceptor.join(3000);
+            }
+        }
     }
 
     @Test

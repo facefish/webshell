@@ -13,7 +13,7 @@
 
   <groupId>org.webshell</groupId>
   <artifactId>webshell</artifactId>
-  <version>0.2.0</version>
+  <version>0.8.0</version>
   <name>webshell</name>
   <description>Web SSH terminal with command library and batch execution</description>
 
@@ -76,10 +76,16 @@
       <artifactId>spring-security-test</artifactId>
       <scope>test</scope>
     </dependency>
-    <!-- 内嵌 sshd，用于集成测试真实 SSH 链路（终端/批量执行） -->
+    <!-- 内嵌 sshd，用于集成测试真实 SSH 链路（终端/批量执行/SFTP） -->
     <dependency>
       <groupId>org.apache.sshd</groupId>
       <artifactId>sshd-core</artifactId>
+      <version>${mina-sshd.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.sshd</groupId>
+      <artifactId>sshd-sftp</artifactId>
       <version>${mina-sshd.version}</version>
       <scope>test</scope>
     </dependency>

@@ -3,7 +3,10 @@ package org.webshell.domain;
 import jakarta.persistence.*;
 
 @Entity
-@Table(name = "host_acl", uniqueConstraints = @UniqueConstraint(columnNames = {"host_id", "user_id"}))
+@Table(name = "host_acl",
+        uniqueConstraints = @UniqueConstraint(columnNames = {"host_id", "user_id"}),
+        // v0.6.3：唯一约束生成的索引以 host_id 前导，按用户反查 ACL（exists/findByUserId）用不上
+        indexes = @Index(name = "idx_acl_user", columnList = "user_id"))
 public class HostAclEntity {
 
     @Id

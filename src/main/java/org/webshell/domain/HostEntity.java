@@ -7,7 +7,12 @@ import org.hibernate.type.SqlTypes;
 import java.time.Instant;
 
 @Entity
-@Table(name = "hosts")
+@Table(name = "hosts", indexes = {
+        // v0.6.3：CSV 导入判重键（地址+端口+用户名）逐行查询，此前全表无索引
+        @Index(name = "idx_hosts_endpoint", columnList = "hostname, port, ssh_username"),
+        // v0.6.3：listVisible 非 ADMIN 走 findByOwnerIdOrIdIn（SQL 层属主过滤）
+        @Index(name = "idx_hosts_owner", columnList = "owner_id")
+})
 public class HostEntity {
 
     public enum AuthType { PASSWORD, KEY }
@@ -59,6 +64,14 @@ public class HostEntity {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt = Instant.now();
 
+    /** 最近一次连通性巡检时间（F10.3）；NULL = 从未巡检 */
+    @Column(name = "last_check_at")
+    private Instant lastCheckAt;
+
+    /** 巡检结果：UP | DOWN（F10.3） */
+    @Column(name = "last_check_status", length = 8)
+    private String lastCheckStatus;
+
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
     public String getName() { return name; }
@@ -87,4 +100,8 @@ public class HostEntity {
     public void setRemark(String v) { this.remark = v; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant v) { this.createdAt = v; }
+    public Instant getLastCheckAt() { return lastCheckAt; }
+    public void setLastCheckAt(Instant v) { this.lastCheckAt = v; }
+    public String getLastCheckStatus() { return lastCheckStatus; }
+    public void setLastCheckStatus(String v) { this.lastCheckStatus = v; }
 }

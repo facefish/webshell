@@ -31,9 +31,11 @@ public class CommandController {
     }
 
     @GetMapping
-    public List<Map<String, Object>> list(Authentication auth) {
+    public List<Map<String, Object>> list(@RequestParam(required = false) String q,
+                                          @RequestParam(required = false) String tag,
+                                          Authentication auth) {
         AppUserDetails user = (AppUserDetails) auth.getPrincipal();
-        return commandService.listFor(user).stream().map(c -> toMap(c, user)).toList();
+        return commandService.listFor(user, q, tag).stream().map(c -> toMap(c, user)).toList();
     }
 
     @PostMapping
@@ -57,10 +59,10 @@ public class CommandController {
         return Map.of("ok", true);
     }
 
-    /** 终端快捷面板/批量执行引用命令时记录使用（F5.4） */
+    /** 终端快捷面板/批量执行引用命令时记录使用（F5.4）。v0.6.3：带鉴权 + 原子自增 */
     @PostMapping("/{id}/use")
     public Map<String, Object> use(@PathVariable Long id, Authentication auth) {
-        commandService.recordUse(id);
+        commandService.recordUse(id, (AppUserDetails) auth.getPrincipal());
         return Map.of("ok", true);
     }
 

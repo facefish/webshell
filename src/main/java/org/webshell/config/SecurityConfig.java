@@ -59,7 +59,8 @@ public class SecurityConfig {
     }
 
     @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+    public SecurityFilterChain filterChain(HttpSecurity http,
+                                           org.webshell.security.AccountCheckFilter accountCheckFilter) throws Exception {
         CookieCsrfTokenRepository csrfRepo = CookieCsrfTokenRepository.withHttpOnlyFalse();
         CsrfTokenRequestAttributeHandler csrfHandler = new CsrfTokenRequestAttributeHandler();
         csrfHandler.setCsrfRequestAttributeName(null);
@@ -69,6 +70,9 @@ public class SecurityConfig {
                     .csrfTokenRepository(csrfRepo)
                     .csrfTokenRequestHandler(csrfHandler))
             .addFilterAfter(new CsrfCookieFilter(), org.springframework.security.web.csrf.CsrfFilter.class)
+            // v0.6.8：认证上下文建立后、授权前做账号时效复核（停用/降权/改密踢旧会话）
+            .addFilterAfter(accountCheckFilter,
+                    org.springframework.security.web.context.SecurityContextHolderFilter.class)
             .authorizeHttpRequests(auth -> auth
                     .requestMatchers("/api/login", "/api/login/totp", "/api/me").permitAll()
                     .requestMatchers("/actuator/health", "/actuator/info").permitAll()

@@ -5,7 +5,14 @@ import jakarta.persistence.*;
 import java.time.Instant;
 
 @Entity
-@Table(name = "terminal_sessions")
+@Table(name = "terminal_sessions", indexes = {
+        @Index(name = "idx_ts_started_at", columnList = "started_at"),
+        @Index(name = "idx_ts_state", columnList = "state"),
+        @Index(name = "idx_ts_user_state", columnList = "user_id, state"),
+        // v0.6.3：会话列表最高频查询是 user_id = ? + ORDER BY started_at DESC 分页，
+        // (user_id,state) 前导列匹配不上该排序
+        @Index(name = "idx_ts_user_started", columnList = "user_id, started_at")
+})
 public class TerminalSessionEntity {
 
     @Id

@@ -12,7 +12,6 @@ import org.webshell.ssh.TerminalSshHandle;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -40,6 +39,8 @@ public final class TerminalSession {
     private final AtomicLong lastWsFrame = new AtomicLong(System.currentTimeMillis());
     /** 暂留截止时间戳（毫秒），0 = 未暂留 */
     private volatile long parkedUntilMs = 0;
+    /** 进入暂留的时刻（毫秒），v0.6.2 供每用户暂留上限按最旧踢除 */
+    private volatile long parkedAtMs = 0;
 
     TerminalSession(WebSocketSession ws, TerminalSshHandle ssh, CastRecorder recorder,
                     Long sessionId, Long userId, String hostLabel) {
@@ -58,6 +59,8 @@ public final class TerminalSession {
     public long getLastWsFrame() { return lastWsFrame.get(); }
     public long getParkedUntilMs() { return parkedUntilMs; }
     public void setParkedUntilMs(long v) { this.parkedUntilMs = v; }
+    public long getParkedAtMs() { return parkedAtMs; }
+    public void setParkedAtMs(long v) { this.parkedAtMs = v; }
 
     public boolean isAttached() {
         WebSocketSession w = ws;
@@ -88,18 +91,23 @@ public final class TerminalSession {
     }
 
     private void pump(InputStream in) {
+        // 每流一个解码器：跨块的多字节字符（中文/emoji）不能按块独立转 String
+        Utf8StreamDecoder decoder = new Utf8StreamDecoder();
         byte[] buf = new byte[8192];
         try {
             int n;
             while (!closed.get() && (n = in.read(buf)) != -1) {
                 byte[] chunk = java.util.Arrays.copyOf(buf, n);
-                if (recorder != null) recorder.writeOutput(new String(chunk, StandardCharsets.UTF_8));
+                if (recorder != null) {
+                    String text = decoder.decode(chunk);
+                    if (!text.isEmpty()) recorder.writeOutput(text);
+                }
                 WebSocketSession w = ws;
+                // v0.6.9：跨线程发送由 TerminalManager 注入的 ConcurrentWebSocketSessionDecorator
+                // 排队串行化（超发送时限/缓冲上限自动断开），不再用 synchronized 阻塞两个泵
                 if (w != null) {
                     try {
-                        synchronized (w) {
-                            if (w.isOpen()) w.sendMessage(new BinaryMessage(chunk));
-                        }
+                        if (w.isOpen()) w.sendMessage(new BinaryMessage(chunk));
                     } catch (Exception e) {
                         log.debug("[{}] 输出帧发送失败（WS 可能刚断开）: {}", hostLabel, e.getMessage());
                     }
@@ -108,6 +116,10 @@ public final class TerminalSession {
             }
         } catch (IOException ignore) {
             // 连接关闭，正常退出
+        }
+        if (recorder != null) {
+            String tail = decoder.flush();
+            if (!tail.isEmpty()) recorder.writeOutput(tail);
         }
         if (!closed.get()) {
             log.debug("[{}] 远端 shell 输出流结束", hostLabel);
@@ -137,9 +149,7 @@ public final class TerminalSession {
         WebSocketSession w = ws;
         if (w == null) return;
         try {
-            synchronized (w) {
-                if (w.isOpen()) w.sendMessage(new TextMessage(MAPPER.writeValueAsString(payload)));
-            }
+            if (w.isOpen()) w.sendMessage(new TextMessage(MAPPER.writeValueAsString(payload)));
         } catch (Exception e) {
             log.warn("发送 WS 控制帧失败: {}", e.getMessage());
         }
@@ -155,12 +165,10 @@ public final class TerminalSession {
         WebSocketSession w = ws;
         if (w != null) {
             try {
-                synchronized (w) {
-                    if (w.isOpen()) {
-                        w.sendMessage(new TextMessage(MAPPER.writeValueAsString(
-                                java.util.Map.of("type", "closed", "reason", reason))));
-                        w.close(CloseStatus.NORMAL);
-                    }
+                if (w.isOpen()) {
+                    w.sendMessage(new TextMessage(MAPPER.writeValueAsString(
+                            java.util.Map.of("type", "closed", "reason", reason))));
+                    w.close(CloseStatus.NORMAL);
                 }
             } catch (Exception ignore) {}
         }

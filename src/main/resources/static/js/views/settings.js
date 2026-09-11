@@ -93,13 +93,22 @@ async function setupFlow(body) {
       el('button', { class: 'btn', onclick: () => m.close() }, '取消'),
       el('button', {
         class: 'btn btn-primary',
-        onclick: async () => {
+        // v0.6.8：请求期间禁用——双击会提交两次 enable，第二次报"已开启"
+        // 且错误 toast 叠在恢复码弹窗上，极易被误读为开通失败
+        onclick: async e => {
+          const btn = e.currentTarget;
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             const res = await post('/api/me/totp/enable', { code: code.value.trim() });
             m.close();
             showRecoveryCodes(res.recoveryCodes || []);
-            if (rootEl) rootEl.replaceChildren(buildTotpSection(), buildPrefsSection(), buildParkedSection());
-          } catch (e) { toast(e.message, 'err'); }
+            // v0.6.11：重渲染挂在既有的 .settings-page 容器内——直接 replaceChildren(rootEl)
+            // 会丢掉布局包装 div，开通后页面变成全宽无间距
+            const page = rootEl?.querySelector('.settings-page');
+            if (page) page.replaceChildren(buildTotpSection(), buildPrefsSection(), buildParkedSection());
+          } catch (e2) { toast(e2.message, 'err'); }
+          finally { btn.disabled = false; }
         },
       }, '验证并开启'),
     ],
@@ -108,15 +117,18 @@ async function setupFlow(body) {
 }
 
 function showRecoveryCodes(codes) {
-  modal({
+  // v0.6.8：persistent——恢复码仅显示一次且无重新生成入口，误点遮罩/ESC 关闭即永久丢失，
+  // 只能通过「我已保存」按钮关闭
+  const m = modal({
     title: '请保存恢复码（仅显示这一次）',
     wide: true,
+    persistent: true,
     body: el('div', {},
       el('p', { class: 'hint', style: { marginTop: 0 } },
         '无法使用验证器时，可用恢复码替代动态码登录；每个仅可用一次。请离线妥善保存。'),
       el('div', { class: 'recovery-grid mono-secret' },
         codes.map(c => el('div', {}, c)))),
-    footer: [el('button', { class: 'btn btn-primary', onclick: () => { } }, '我已保存')],
+    footer: [el('button', { class: 'btn btn-primary', onclick: () => m.close() }, '我已保存')],
   });
 }
 
@@ -131,13 +143,17 @@ async function disableFlow(body) {
       el('button', { class: 'btn', onclick: () => m.close() }, '取消'),
       el('button', {
         class: 'btn btn-danger',
-        onclick: async () => {
+        onclick: async e => {
+          const btn = e.currentTarget; // v0.6.8：请求期间禁用，防双击重复提交
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await post('/api/me/totp/disable', { code: code.value.trim() });
             m.close();
             toast('两步验证已关闭', 'ok');
             body.replaceChildren(renderDisabled(body));
-          } catch (e) { toast(e.message, 'err'); }
+          } catch (e2) { toast(e2.message, 'err'); }
+          finally { btn.disabled = false; }
         },
       }, '确认关闭'),
     ],

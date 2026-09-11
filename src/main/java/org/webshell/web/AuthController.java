@@ -21,6 +21,8 @@ import org.webshell.config.AppProperties;
 import org.webshell.crypto.CredentialCipher;
 import org.webshell.domain.UserEntity;
 import org.webshell.repo.UserRepo;
+import org.webshell.security.AccountCheckFilter;
+import org.webshell.security.AccountCheckService;
 import org.webshell.security.AppUserDetails;
 import org.webshell.security.TotpUtil;
 import org.webshell.service.AuditService;
@@ -28,6 +30,7 @@ import org.webshell.service.AuditService;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
@@ -46,7 +49,9 @@ public class AuthController {
 
     record LoginRequest(@NotBlank String username, @NotBlank String password) {}
     record TotpRequest(@NotBlank String code, Boolean rememberDevice) {}
-    record PasswordRequest(@NotBlank String oldPassword, @NotBlank String newPassword) {}
+    record PasswordRequest(@NotBlank String oldPassword,
+                           @NotBlank @jakarta.validation.constraints.Size(min = 8, max = 128,
+                                   message = "新密码长度需为 8-128 位") String newPassword) {}
 
     private static final int MAX_FAILS = 5;
     private static final long LOCK_MS = 10 * 60 * 1000L;
@@ -62,27 +67,53 @@ public class AuthController {
     private final AppProperties props;
     private final AuditService audit;
     private final CredentialCipher cipher;
+    private final AccountCheckService accountCheck;
+    private final org.webshell.terminal.TerminalManager terminalManager;
     private final SecurityContextRepository contextRepository = new HttpSessionSecurityContextRepository();
 
+    /**
+     * v0.6.6：恢复码消费专用事务模板（REQUIRES_NEW）——锁内重开独立持久化上下文再
+     * 读-改-写，findById 必然命中 DB 最新已提交状态（与 open-in-view 配置无关）。
+     * 原先解析的是锁外加载的请求级实体快照：两路并发各基于过期快照消费+保存，
+     * 后写者会把先写者已消费的恢复码"复活"（单次有效被突破）。
+     */
+    private final org.springframework.transaction.support.TransactionTemplate recoveryTx;
+
     private final Map<String, FailState> failStates = new ConcurrentHashMap<>();
+
+    /** v0.6.10：IP 维度防爆破计数（键 = 解析后的来源 IP）。跨用户名累计，补齐按用户名计数
+     *  无法覆盖的"单 IP 低频遍历用户名"spraying；与 failStates 同窗口/锁定时长。 */
+    private final Map<String, FailState> ipFailStates = new ConcurrentHashMap<>();
+
+    /** v0.6.2：恢复码消费串行化锁（按用户）。无并发防护时两个并发请求的"读-改-写"互相覆盖，
+     *  后写者会把先写者已消费的恢复码复活。锁对象数随用户数有界，不回收。 */
+    private final Map<Long, Object> recoveryLocks = new ConcurrentHashMap<>();
 
     private record FailState(int count, long firstFailAt, long lockedUntil) {}
 
     public AuthController(AuthenticationManager authManager, UserRepo userRepo,
                           PasswordEncoder encoder, AppProperties props, AuditService audit,
-                          CredentialCipher cipher) {
+                          CredentialCipher cipher, AccountCheckService accountCheck,
+                          org.webshell.terminal.TerminalManager terminalManager,
+                          org.springframework.transaction.PlatformTransactionManager txManager) {
         this.authManager = authManager;
         this.userRepo = userRepo;
         this.encoder = encoder;
         this.props = props;
         this.audit = audit;
         this.cipher = cipher;
+        this.accountCheck = accountCheck;
+        this.terminalManager = terminalManager;
+        this.recoveryTx = new org.springframework.transaction.support.TransactionTemplate(txManager);
+        this.recoveryTx.setPropagationBehavior(
+                org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     @PostMapping("/login")
     public ResponseEntity<?> login(@RequestBody @Validated LoginRequest req, HttpServletRequest request,
                                    HttpServletResponse response) {
         String username = req.username().trim();
+        String ip = clientIp(request);
         FailState state = failStates.get(username);
         long now = System.currentTimeMillis();
         if (state != null && state.lockedUntil() > now) {
@@ -90,6 +121,8 @@ public class AuthController {
             return ResponseEntity.status(HttpStatus.LOCKED)
                     .body(Map.of("code", "LOCKED", "message", "失败次数过多，已锁定，请 " + remainMin + " 分钟后再试"));
         }
+        ResponseEntity<?> ipLocked = ipLockedResponse(ip, now);
+        if (ipLocked != null) return ipLocked;
 
         try {
             Authentication auth = authManager.authenticate(
@@ -111,11 +144,19 @@ public class AuthController {
             }
 
             String via = entity != null && entity.isTotpEnabled() ? "登录成功（记住设备跳过二次验证）" : "登录成功";
-            establishSession(auth, request, response);
+            // v0.6.8：清除上一用户可能残留的 TOTP 待验证属性——否则同会话另一用户登录后，
+            // 5 分钟内仍可凭残留的 PENDING_ID + 原用户验证码经 /api/login/totp 冒名建立会话
+            var staleSession = request.getSession(false);
+            if (staleSession != null) {
+                staleSession.removeAttribute(PENDING_KEY);
+                staleSession.removeAttribute(PENDING_AT_KEY);
+            }
+            establishSession(auth, request, response, entity);
             audit.log(user, "LOGIN", via + " (" + clientIp(request) + ")");
             return ResponseEntity.ok(Map.of("username", user.getUsername(), "role", user.getRole().name()));
         } catch (AuthenticationException e) {
-            recordFail(username, now);
+            recordFail(username, now, request);
+            failDelay(); // v0.6.11：失败响应固定延迟（见方法注释），锁定阈值前的尝试不再可全速并发
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("code", "BAD_CREDENTIALS", "message", "用户名或密码错误"));
         }
@@ -133,7 +174,8 @@ public class AuthController {
                     .body(Map.of("code", "TOTP_EXPIRED", "message", "验证会话已过期，请重新登录"));
         }
         UserEntity entity = userRepo.findById(pendingId).orElse(null);
-        if (entity == null || !entity.isTotpEnabled()) {
+        // v0.6.2：复查 enabled——待验证窗口内被停用的账号不得凭验证码完成登录（与第一步对齐）
+        if (entity == null || !entity.isTotpEnabled() || !entity.isEnabled()) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("code", "TOTP_EXPIRED", "message", "验证会话已过期，请重新登录"));
         }
@@ -146,11 +188,13 @@ public class AuthController {
             return ResponseEntity.status(HttpStatus.LOCKED)
                     .body(Map.of("code", "LOCKED", "message", "失败次数过多，已锁定，请 " + remainMin + " 分钟后再试"));
         }
+        ResponseEntity<?> ipLocked = ipLockedResponse(clientIp(request), now);
+        if (ipLocked != null) return ipLocked;
 
         if (!verifySecondFactor(entity, req.code())) {
-            recordFail(username, now);
-            FailState prev = failStates.get(username);
-            int remain = prev == null ? MAX_FAILS - 1 : Math.max(MAX_FAILS - prev.count(), 0);
+            int count = recordFail(username, now, request); // 直接用原子计数，不再回读（v0.6.5）
+            int remain = Math.max(MAX_FAILS - count, 0);
+            failDelay(); // v0.6.11：与密码失败路径一致的固定延迟
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("code", "BAD_CODE", "message", "验证码错误（还剩 " + remain + " 次机会）"));
         }
@@ -160,7 +204,7 @@ public class AuthController {
 
         AppUserDetails user = new AppUserDetails(entity);
         Authentication auth = new UsernamePasswordAuthenticationToken(user, null, user.getAuthorities());
-        establishSession(auth, request, response);
+        establishSession(auth, request, response, entity);
         if (Boolean.TRUE.equals(req.rememberDevice())) {
             addRememberCookie(response, entity);
         }
@@ -168,46 +212,137 @@ public class AuthController {
         return ResponseEntity.ok(Map.of("username", user.getUsername(), "role", user.getRole().name()));
     }
 
-    /** 校验 6 位动态码；恢复码单次有效（命中即从哈希列表移除，F8.2） */
+    /** 校验 6 位动态码；恢复码单次有效（命中即从哈希列表移除，F8.2）。
+     *  v0.7：动态码增加重放防护——命中步进经 advanceTotpStep 原子推进（条件更新
+     *  影响行数 0 = 同码/旧码重放），同一码在 90s 有效窗内二次提交被拒（RFC 6238 §5.2）。
+     *  推进放在 REQUIRES_NEW 短事务里（与恢复码消费同一模板语义：独立提交，不随
+     *  请求级上下文回滚）。 */
     private boolean verifySecondFactor(UserEntity entity, String code) {
         if (code == null || code.isBlank()) return false;
         try {
             String secret = new String(cipher.unsealBytes(entity.getTotpSecretCipher(), entity.getTotpNonce()),
                     StandardCharsets.UTF_8);
-            if (TotpUtil.verify(secret, code)) return true;
+            long step = TotpUtil.verifyStep(secret, code);
+            if (step > 0) {
+                Integer advanced = recoveryTx.execute(t -> userRepo.advanceTotpStep(entity.getId(), step));
+                return advanced != null && advanced > 0;
+            }
         } catch (Exception e) {
             return false;
         }
-        // 恢复码（存 SHA-256 哈希，命中即消费）
+        // 恢复码（存 SHA-256 哈希，命中即消费；消费全程持用户级锁 + REQUIRES_NEW 事务，
+        // 基于最新已提交状态读-改-写，防止并发消费把已用码复活）
         String normalized = TotpUtil.normalizeRecoveryCode(code);
         if (normalized.length() != 8 || entity.getRecoveryCodes() == null) return false;
-        try {
-            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-            var hashes = new java.util.concurrent.CopyOnWriteArrayList<>(
-                    mapper.readValue(entity.getRecoveryCodes(), String[].class));
-            String hash = TotpUtil.sha256Hex(normalized);
-            if (!hashes.contains(hash)) return false;
-            hashes.remove(hash);
-            entity.setRecoveryCodes(mapper.writeValueAsString(hashes));
-            userRepo.save(entity);
+        synchronized (recoveryLocks.computeIfAbsent(entity.getId(), k -> new Object())) {
+            Integer remaining = recoveryTx.execute(t -> {
+                UserEntity fresh = userRepo.findById(entity.getId()).orElse(null);
+                if (fresh == null || fresh.getRecoveryCodes() == null) return -1;
+                try {
+                    var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+                    var hashes = new java.util.ArrayList<>(
+                            java.util.Arrays.asList(mapper.readValue(fresh.getRecoveryCodes(), String[].class)));
+                    if (!hashes.remove(TotpUtil.sha256Hex(normalized))) return -1;
+                    fresh.setRecoveryCodes(mapper.writeValueAsString(hashes));
+                    userRepo.save(fresh); // 并入 REQUIRES_NEW 事务，随其提交
+                    return hashes.size();
+                } catch (Exception e) {
+                    return -1;
+                }
+            });
+            if (remaining == null || remaining < 0) return false;
+            audit.log(null, "RECOVERY_CODE_USED", "用户 " + entity.getUsername()
+                    + " 使用恢复码完成二次验证（剩余 " + remaining + " 个）");
             return true;
-        } catch (Exception e) {
-            return false;
         }
     }
 
-    private void establishSession(Authentication auth, HttpServletRequest request, HttpServletResponse response) {
+    private void establishSession(Authentication auth, HttpServletRequest request, HttpServletResponse response,
+                                  UserEntity entity) {
+        // 会话固定防护（v0.5.3）：认证成功后轮换 sessionId，预置会话 id 无法继承已认证上下文。
+        // changeSessionId 保留会话属性（CSRF token 等）；TOTP 待验证属性在调用前已移除。
+        if (request.getSession(false) != null) request.changeSessionId();
         SecurityContext context = SecurityContextHolder.createEmptyContext();
         context.setAuthentication(auth);
         SecurityContextHolder.setContext(context);
         contextRepository.saveContext(context, request, response);
+        // v0.6.8：记录登录时的凭证纪元，供 AccountCheckFilter 对比改密后踢出旧会话
+        request.getSession(true).setAttribute(AccountCheckFilter.EPOCH_ATTR,
+                AccountCheckService.epochOf(entity));
     }
 
-    private void recordFail(String username, long now) {
-        FailState prev = failStates.getOrDefault(username, new FailState(0, now, 0));
-        int count = prev.count() + 1;
-        if (prev.firstFailAt() < now - LOCK_MS) count = 1; // 窗口外重新计数
-        failStates.put(username, new FailState(count, now, count >= MAX_FAILS ? now + LOCK_MS : 0));
+    /** v0.6.5：读-改-写整体放进 compute（ConcurrentHashMap 同 key 串行执行）——
+     *  原先 getOrDefault→计算→put 三步分离，并发失败请求读到同一 prev 互相覆盖，
+     *  计数永远到不了 MAX_FAILS，账号锁定可被并发爆破绕过。返回最新计数供调用方提示。
+     *  v0.6.10：同时累计 IP 维度计数（跨用户名，阈值 webshell.security.login-max-fails-per-ip；
+     *  0 = 关闭；成功登录只清用户名计数——穿插成功不应重置爆破窗口）。 */
+    int recordFail(String username, long now, HttpServletRequest request) {
+        evictStaleFailStates(now);
+        FailState next = failStates.compute(username, (k, prev) -> {
+            boolean staleWindow = prev == null || prev.firstFailAt() < now - LOCK_MS;
+            int count = staleWindow ? 1 : prev.count() + 1; // 窗口外重新计数
+            return new FailState(count, now, count >= MAX_FAILS ? now + LOCK_MS : 0);
+        });
+        if (next.count() == MAX_FAILS) {
+            audit.log(null, "LOGIN_LOCKED", "连续 " + MAX_FAILS + " 次失败，账号锁定 10 分钟（用户: "
+                    + username + "，来源: " + clientIp(request) + "）");
+        }
+        countIpFail(request, now);
+        return next.count();
+    }
+
+    /** v0.6.11：登录失败（密码错/验证码错）响应前的固定延迟，webshell.security.login-fail-delay-ms，0 = 关闭。
+     *  此前锁定阈值前的所有尝试可全速并发；固定延迟抬高在线爆破与"按用户名恶意锁定受害者"的时间成本。
+     *  在 recordFail 之后调用（其内部 compute 锁已释放，不持锁睡眠）；锁定响应（423）不做凭据校验，不加延迟。 */
+    void failDelay() {
+        long ms = props.getSecurity().getLoginFailDelayMs();
+        if (ms <= 0) return;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // 恢复中断位并尽快返回
+        }
+    }
+
+    /** IP 维度失败累计；达到阈值锁定 10 分钟并写审计。来源未知（mock/异常容器）时不计。 */
+    private void countIpFail(HttpServletRequest request, long now) {
+        int max = props.getSecurity().getLoginMaxFailsPerIp();
+        String ip = clientIp(request);
+        if (max <= 0 || ip == null) return;
+        evictStaleIpFails(now);
+        FailState next = ipFailStates.compute(ip, (k, prev) -> {
+            boolean staleWindow = prev == null || prev.firstFailAt() < now - LOCK_MS;
+            int count = staleWindow ? 1 : prev.count() + 1;
+            return new FailState(count, now, count >= max ? now + LOCK_MS : 0);
+        });
+        if (next.count() == max) {
+            audit.log(null, "LOGIN_IP_LOCKED", "来源 IP 连续 " + max
+                    + " 次登录失败（跨用户名累计），该 IP 锁定 10 分钟（来源: " + ip + "）");
+        }
+    }
+
+    /** IP 已锁定时返回 423 响应，否则 null（在用户名锁定检查之后、凭据校验之前拦截） */
+    private ResponseEntity<?> ipLockedResponse(String ip, long now) {
+        if (ip == null) return null;
+        FailState s = ipFailStates.get(ip);
+        if (s == null || s.lockedUntil() <= now) return null;
+        long remainMin = (s.lockedUntil() - now) / 60000 + 1;
+        return ResponseEntity.status(HttpStatus.LOCKED)
+                .body(Map.of("code", "IP_LOCKED", "message", "该来源 IP 失败次数过多，已锁定，请 " + remainMin + " 分钟后再试"));
+    }
+
+    /** 防爆破状态过期淘汰（v0.5.3）：随机用户名攻击可无限撑大内存，超阈值时清除已过期条目 */
+    private void evictStaleFailStates(long now) {
+        if (failStates.size() < 256) return;
+        failStates.entrySet().removeIf(e -> e.getValue().lockedUntil() <= now
+                && e.getValue().firstFailAt() < now - LOCK_MS);
+    }
+
+    /** IP 计数淘汰（v0.6.10）：同 failStates 模式，阈值放宽到 1024（真实来源 IP 数量有限） */
+    private void evictStaleIpFails(long now) {
+        if (ipFailStates.size() < 1024) return;
+        ipFailStates.entrySet().removeIf(e -> e.getValue().lockedUntil() <= now
+                && e.getValue().firstFailAt() < now - LOCK_MS);
     }
 
     // ---------- "记住此设备" Cookie（F8.3）：userId:开通时间:过期时间:HMAC ----------
@@ -230,6 +365,7 @@ public class AuthController {
         String payload = entity.getId() + ":" + enrolled + ":" + expires;
         Cookie cookie = new Cookie(REMEMBER_COOKIE, payload + ":" + hmacSign(payload));
         cookie.setHttpOnly(true);
+        cookie.setSecure(true); // 30 天 2FA 旁路凭证，不允许经明文 HTTP 暴露（v0.6.5）
         cookie.setPath("/api");
         cookie.setMaxAge((int) REMEMBER_TTL.toSeconds());
         cookie.setAttribute("SameSite", "Strict");
@@ -256,7 +392,10 @@ public class AuthController {
             boolean ok = userId == entity.getId()
                     && enrolled == entity.getTotpEnrolledAt().getEpochSecond()
                     && expires > Instant.now().getEpochSecond()
-                    && hmacSign(payload).equals(parts[3]);
+                    // 常量时间比较（v0.6.5）：String.equals 短路逐位，签名比较存在计时侧信道
+                    && MessageDigest.isEqual(
+                            hmacSign(payload).getBytes(StandardCharsets.UTF_8),
+                            parts[3].getBytes(StandardCharsets.UTF_8));
             return ok;
         } catch (NumberFormatException e) {
             return false;
@@ -291,21 +430,33 @@ public class AuthController {
     }
 
     @PostMapping("/me/password")
-    public Map<String, Object> changePassword(@RequestBody @Validated PasswordRequest req, Authentication authentication) {
+    public Map<String, Object> changePassword(@RequestBody @Validated PasswordRequest req,
+                                              Authentication authentication, HttpServletRequest request) {
         AppUserDetails user = (AppUserDetails) authentication.getPrincipal();
         var entity = userRepo.findById(user.getId()).orElseThrow();
         if (!encoder.matches(req.oldPassword(), entity.getPasswordHash())) {
             throw new IllegalArgumentException("原密码错误");
         }
-        if (req.newPassword().length() < 8) throw new IllegalArgumentException("新密码至少 8 位");
         entity.setPasswordHash(encoder.encode(req.newPassword()));
+        entity.setPwdChangedAt(Instant.now());
         userRepo.save(entity);
-        audit.log(user, "PASSWORD_CHANGED", "修改自己的密码");
+        // v0.6.8：凭证纪元前移——其他在线会话被 AccountCheckFilter 踢出；
+        // 当前会话同步刷新纪元（自己不必重新登录）。逐出缓存让复核立即看到新纪元。
+        accountCheck.evict(user.getId());
+        // v0.6.9：已建立的终端 WS 连接不经过 AccountCheckFilter，同样强制下线
+        // （防密码泄露后旧终端窗口残留，重新连接即用新密码）。
+        terminalManager.terminateUserSessions(user.getId(), "PASSWORD_CHANGED");
+        var session = request.getSession(false);
+        if (session != null) {
+            session.setAttribute(AccountCheckFilter.EPOCH_ATTR, AccountCheckService.epochOf(entity));
+        }
+        audit.log(user, "PASSWORD_CHANGED", "修改自己的密码（其他在线会话已失效）");
         return Map.of("ok", true);
     }
 
+    /** v0.6.10：经 ClientIps 统一解析（可信代理感知）。XFF 最左段可伪造，默认不采信——
+     *  反向代理部署需配置 webshell.security.trusted-proxies 才恢复真实客户端 IP。 */
     private String clientIp(HttpServletRequest req) {
-        String xff = req.getHeader("X-Forwarded-For");
-        return xff != null && !xff.isBlank() ? xff.split(",")[0].trim() : req.getRemoteAddr();
+        return org.webshell.security.ClientIps.resolve(req, props.getSecurity().getTrustedProxies());
     }
 }

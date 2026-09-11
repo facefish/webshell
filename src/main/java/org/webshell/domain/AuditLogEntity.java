@@ -7,7 +7,12 @@ import org.hibernate.type.SqlTypes;
 import java.time.Instant;
 
 @Entity
-@Table(name = "audit_logs")
+@Table(name = "audit_logs", indexes = {
+        @Index(name = "idx_audit_created_at", columnList = "created_at"),
+        // v0.6.3：非 ADMIN 的日志查询固定带 user_id 过滤 + created_at 排序（v0.5.1 最小权限），
+        // 且该表默认永久保留（retention.audit-log-days: 0），缺此索引时为全表扫
+        @Index(name = "idx_audit_user_created", columnList = "user_id, created_at")
+})
 public class AuditLogEntity {
 
     @Id

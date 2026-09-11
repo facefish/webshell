@@ -50,6 +50,17 @@ public class UserEntity {
     @Column(name = "totp_enrolled_at")
     private Instant totpEnrolledAt;
 
+    /** v0.6.8：凭证纪元——任何改密路径写当前时刻；会话上记录登录时的值，
+     *  AccountCheckFilter 对比不一致即踢会话（改密后其他在线会话失效）。 */
+    @Column(name = "pwd_changed_at")
+    private Instant pwdChangedAt;
+
+    /** v0.7：已消费的最大 TOTP 步进（重放防护）。仅经 UserRepo.advanceTotpStep 原子推进，
+     *  同码/旧码二次提交条件更新命中 0 行即拒绝。跨 disable/re-enable 保留——
+     *  清空会重新打开"关 2FA 的码再用于开 2FA"的重放窗。 */
+    @Column(name = "last_totp_step")
+    private Long lastTotpStep;
+
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
     public String getUsername() { return username; }
@@ -72,4 +83,8 @@ public class UserEntity {
     public void setRecoveryCodes(String v) { this.recoveryCodes = v; }
     public Instant getTotpEnrolledAt() { return totpEnrolledAt; }
     public void setTotpEnrolledAt(Instant v) { this.totpEnrolledAt = v; }
+    public Instant getPwdChangedAt() { return pwdChangedAt; }
+    public void setPwdChangedAt(Instant v) { this.pwdChangedAt = v; }
+    public Long getLastTotpStep() { return lastTotpStep; }
+    public void setLastTotpStep(Long v) { this.lastTotpStep = v; }
 }

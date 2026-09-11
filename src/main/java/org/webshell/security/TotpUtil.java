@@ -65,21 +65,34 @@ public final class TotpUtil {
         return out.toByteArray();
     }
 
-    /** 用当前系统时间校验（±1 窗口容差，S14） */
+    /** 用当前系统时间校验（±1 窗口容差，S14）。登录/开关 2FA 路径自 v0.7 起改用
+     *  {@link #verifyStep}（重放防护）；此布尔版仅供无重放语义的调用与向量测试。 */
     public static boolean verify(String base32Secret, String code) {
         return verify(base32Secret, code, System.currentTimeMillis() / 1000L, 1);
     }
 
     /** 包内可见：供 RFC 向量测试注入固定时间 */
     static boolean verify(String base32Secret, String code, long unixSeconds, int window) {
-        if (code == null || !code.trim().matches("\\d{6}")) return false;
+        return verifyStep(base32Secret, code, unixSeconds, window) >= 0;
+    }
+
+    /** v0.7 重放防护：命中时返回该动态码的绝对步进（unixSeconds/30 + 窗口偏移，
+     *  同一码的绝对步进恒定，不受校验时刻滑动影响），未命中返回 -1。
+     *  服务端记录已消费的最大步进（users.last_totp_step，经 UserRepo.advanceTotpStep
+     *  原子推进），仅严格更大的步进可通过——同一码在有效窗内二次提交必被拒（RFC 6238 §5.2） */
+    public static long verifyStep(String base32Secret, String code) {
+        return verifyStep(base32Secret, code, System.currentTimeMillis() / 1000L, 1);
+    }
+
+    static long verifyStep(String base32Secret, String code, long unixSeconds, int window) {
+        if (code == null || !code.trim().matches("\\d{6}")) return -1;
         byte[] key = base32Decode(base32Secret);
         long step = unixSeconds / 30L;
         int expected = Integer.parseInt(code.trim());
         for (int i = -window; i <= window; i++) {
-            if (hotp(key, step + i) == expected) return true;
+            if (hotp(key, step + i) == expected) return step + i;
         }
-        return false;
+        return -1;
     }
 
     /** RFC 4226 HOTP 截断，取模 10^6 */

@@ -275,3 +275,26 @@ pre.out {
 .qr-box { background: #fff; padding: 10px; border-radius: 8px; line-height: 0; }
 .qr-box svg { width: 160px; height: 160px; }
 .login-remember { display: flex; gap: 6px; align-items: center; cursor: pointer; font-size: 12.5px; }
+
+/* ---------- v0.6：概览仪表盘 ---------- */
+.dash-page { display: flex; flex-direction: column; gap: 12px; }
+.dash-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.dash-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.dash-card-title { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+.dash-num { font-size: 26px; font-weight: 700; font-family: var(--mono); }
+.dash-num.bad { color: var(--red); }
+.dash-num.warn { color: var(--yellow); }
+.dash-legend { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.dash-legend .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-left: 8px; }
+.dash-legend .dot:first-child { margin-left: 0; }
+.dash-legend .dot.s { background: var(--accent); }
+.dash-legend .dot.t { background: var(--green); }
+.dash-bars { display: flex; align-items: flex-end; gap: 10px; height: 160px; padding: 14px 12px 8px; }
+.dash-bar-col { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 6px; }
+.dash-bar-pair { display: flex; align-items: flex-end; justify-content: center; gap: 4px; height: 108px; }
+.dash-bar { width: 16px; border-radius: 3px 3px 0 0; }
+.dash-bar.s { background: var(--accent); opacity: .85; }
+.dash-bar.t { background: var(--green); opacity: .85; }
+.dash-bar-label { color: var(--muted); font-size: 11px; font-family: var(--mono); }
+.dash-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+@media (max-width: 1000px) { .dash-grid { grid-template-columns: 1fr; } }

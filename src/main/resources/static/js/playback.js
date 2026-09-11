@@ -1,5 +1,5 @@
 // asciinema v2 cast 回放器：解析 cast JSON lines，按时间轴写入 xterm（F4.3）
-import { el } from './ui.js';
+import { el, registerModal } from './ui.js';
 
 export function openPlayback(sessionId, title) {
   const term = new window.Terminal({
@@ -26,11 +26,14 @@ export function openPlayback(sessionId, title) {
   let timer = null;
   let lastRealTime = 0;
   let playedUpTo = 0; // 已播放到的 cast 时间（秒）
+  let closed = false; // v0.6.1：弹窗已关闭（term 已 dispose），迟到回调与定时器一律丢弃
 
   const wrap = el('div', { class: 'player-wrap' }, el('div', { id: 'player-term' }));
   const m = el('div');
-  const modalObj = { close: () => m.remove() };
   m.className = 'modal-overlay';
+  // v0.6.11：登记进弹窗注册表——视图切换/会话失效时 closeAllModals() 能真正停止回放；
+  // close 必须是完整清理的 stop（原先只 remove DOM，定时器与终端会残留继续播放）
+  const unregister = registerModal({ close: () => stop() });
   const box = el('div', { class: 'modal wide' });
   box.append(
     el('div', { class: 'modal-head' }, `回放：${title}`, el('span', { class: 'x', onclick: () => stop() }, '×')),
@@ -62,10 +65,12 @@ export function openPlayback(sessionId, title) {
   }
 
   function stop() {
+    closed = true;
     playing = false;
     if (timer) clearTimeout(timer);
     term.dispose();
     m.remove();
+    unregister();
   }
 
   function restart() {
@@ -92,7 +97,7 @@ export function openPlayback(sessionId, title) {
   speedSel.addEventListener('change', () => { speed = parseFloat(speedSel.value); });
 
   function schedule() {
-    if (!playing) return;
+    if (closed || !playing) return; // v0.6.1：关闭后不再向已 dispose 的终端写入/复活定时器
     if (idx >= events.length) { pause(); return; }
     const now = performance.now();
     playedUpTo += (now - lastRealTime) / 1000 * speed;
@@ -108,17 +113,29 @@ export function openPlayback(sessionId, title) {
     }
     updateLabel();
     if (idx >= events.length) { pause(); return; }
-    const wait = Math.max((events[idx][0] - playedUpTo) / speed * 1000, 8);
+    // v0.6.4：长空档封顶跳过（对齐 asciinema 播放器的 idle limit）——录制中操作员挂机
+    // 半小时就有半小时的事件空档，照实等待的话 8x 倍速也要对着黑屏干等几分钟。
+    // 超过 2s 的等待直接把时间轴推进到下一事件（时间标签同步前跳，反映真实播放位置）。
+    let wait = Math.max((events[idx][0] - playedUpTo) / speed * 1000, 8);
+    if (wait > 2000) {
+      playedUpTo = events[idx][0];
+      wait = 8;
+    }
     timer = setTimeout(schedule, wait);
   }
 
   // 拉取并解析 cast
   fetch(`/api/sessions/${sessionId}/recording`)
     .then(r => {
+      if (r.status === 401) { // v0.6.4：会话过期走全局登出流程，与 api.js 行为一致
+        window.dispatchEvent(new CustomEvent('app:unauthorized'));
+        throw new Error('登录已过期');
+      }
       if (!r.ok) throw new Error('无法获取录制');
       return r.text();
     })
     .then(text => {
+      if (closed) return; // 加载期间弹窗已关闭
       events = [];
       for (const line of text.split('\n')) {
         const t = line.trim();
@@ -133,6 +150,7 @@ export function openPlayback(sessionId, title) {
       play();
     })
     .catch(e => {
+      if (closed) return;
       term.writeln(`\x1b[31m加载录制失败：${e.message}\x1b[0m`);
       pause();
     });

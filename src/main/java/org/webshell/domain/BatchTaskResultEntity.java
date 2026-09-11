@@ -5,10 +5,13 @@ import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
 @Entity
-@Table(name = "batch_task_results")
+@Table(name = "batch_task_results", indexes = {
+        @Index(name = "idx_btr_task", columnList = "task_id")
+})
 public class BatchTaskResultEntity {
 
-    public enum Status { PENDING, RUNNING, SUCCESS, FAILED, TIMEOUT }
+    /** v0.8（F12）：CANCELLED = 任务取消时未开始（排队中被短路）或执行中被中止（关闭 exec 通道） */
+    public enum Status { PENDING, RUNNING, SUCCESS, FAILED, TIMEOUT, CANCELLED }
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

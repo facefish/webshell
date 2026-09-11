@@ -60,6 +60,22 @@ class TotpUtilTest {
         assertArrayEquals(raw, TotpUtil.base32Decode(TotpUtil.base32Encode(raw)));
     }
 
+    /** v0.7 重放防护基础：verifyStep 返回命中的绝对步进，同一码的步进恒定（窗口内校验时刻
+     *  滑动不改变返回值），错码/畸形输入返回 -1——服务端据此只接受严格更大的步进。 */
+    @Test
+    void verifyStepReturnsStableAbsoluteStep() {
+        // RFC 向量：T=59s → 步进 1，码 287082
+        assertEquals(1L, TotpUtil.verifyStep(RFC_SECRET, "287082", 59L, 0));
+        // T=89s 仍处步进 2 的时刻，但码属于步进 1（window=1 命中偏移 -1）→ 返回 1
+        assertEquals(1L, TotpUtil.verifyStep(RFC_SECRET, "287082", 89L, 1));
+        // T=119s 落到步进 3，偏移 -2 已出窗 → 不命中
+        assertEquals(-1L, TotpUtil.verifyStep(RFC_SECRET, "287082", 119L, 1));
+        // 错码与畸形输入
+        assertEquals(-1L, TotpUtil.verifyStep(RFC_SECRET, "000000", 59L, 1));
+        assertEquals(-1L, TotpUtil.verifyStep(RFC_SECRET, null, 59L, 1));
+        assertEquals(-1L, TotpUtil.verifyStep(RFC_SECRET, "28708a", 59L, 1));
+    }
+
     @Test
     void recoveryCodes() {
         List<String> codes = TotpUtil.generateRecoveryCodes(10);

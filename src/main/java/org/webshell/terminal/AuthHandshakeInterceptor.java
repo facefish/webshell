@@ -18,6 +18,13 @@ import java.util.Map;
 @Component
 public class AuthHandshakeInterceptor implements HandshakeInterceptor {
 
+    private final org.webshell.config.AppProperties props;
+
+    /** v0.6.10：clientIp 解析改为可信代理感知（ClientIps 统一实现），需注入配置 */
+    public AuthHandshakeInterceptor(org.webshell.config.AppProperties props) {
+        this.props = props;
+    }
+
     @Override
     public boolean beforeHandshake(ServerHttpRequest request, ServerHttpResponse response,
                                    WebSocketHandler wsHandler, Map<String, Object> attributes) {
@@ -30,24 +37,19 @@ public class AuthHandshakeInterceptor implements HandshakeInterceptor {
             Object principal = auth == null ? null : auth.getPrincipal();
             if (principal instanceof org.webshell.security.AppUserDetails user) {
                 attributes.put("user", user);
-                attributes.put("clientIp", clientIp(req));
-                // 解析查询参数
+                attributes.put("clientIp", org.webshell.security.ClientIps.resolve(
+                        req, props.getSecurity().getTrustedProxies()));
+                // 解析查询参数（cols/rows 与 resize 帧同样钳制，防止握手参数申请巨型 PTY，v0.5.3）
                 Map<String, List<String>> params = UriParams.parse(request.getURI());
                 attributes.put("hostId", firstLong(params, "hostId"));
-                attributes.put("cols", firstInt(params, "cols", 100));
-                attributes.put("rows", firstInt(params, "rows", 30));
+                attributes.put("cols", clamp(firstInt(params, "cols", 100), 10, 1000));
+                attributes.put("rows", clamp(firstInt(params, "rows", 30), 4, 500));
                 attributes.put("resumeSessionId", firstLong(params, "resumeSessionId")); // F9 恢复暂留会话
                 return true;
             }
         }
         response.setStatusCode(HttpStatus.UNAUTHORIZED);
         return false;
-    }
-
-    private String clientIp(HttpServletRequest req) {
-        String xff = req.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) return xff.split(",")[0].trim();
-        return req.getRemoteAddr();
     }
 
     private Long firstLong(Map<String, List<String>> params, String key) {
@@ -66,6 +68,10 @@ public class AuthHandshakeInterceptor implements HandshakeInterceptor {
         } catch (NumberFormatException e) {
             return dflt;
         }
+    }
+
+    private static int clamp(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
     }
 
     @Override

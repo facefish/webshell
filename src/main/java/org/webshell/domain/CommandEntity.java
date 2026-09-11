@@ -7,7 +7,10 @@ import org.hibernate.type.SqlTypes;
 import java.time.Instant;
 
 @Entity
-@Table(name = "commands")
+@Table(name = "commands", indexes = {
+        // v0.6.3：listFor 按 owner 取个人命令
+        @Index(name = "idx_cmd_owner", columnList = "owner_id")
+})
 public class CommandEntity {
 
     @Id

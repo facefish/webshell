@@ -1,7 +1,7 @@
 // 终端视图：主机卡片 + 多标签 xterm + WS 透传 + 命令快捷面板（F3/F5.3）
 // v0.3：会话暂留与恢复（F9）、搜索（F14.1）、OSC 52 剪贴板（F14.2）、连接信息条（F14.3）
 import { get, post } from '../api.js';
-import { el, toast, modal, esc, fmtTime } from '../ui.js';
+import { el, toast, modal, fmtTime, debounce, stripAnsi } from '../ui.js';
 
 const tabs = new Map(); // key -> {hostId, name, term, fit, ws, pane, overlay, pingTimer, ro, closed, ...}
 let activeKey = null;
@@ -9,6 +9,11 @@ let root = null;
 let cmdList = [];
 let cmdSearch = '';
 let execAfterInsert = false; // "插入并执行"开关（会话内记忆，F5.3）
+let hostCache = []; // 已解析的主机列表，避免搜索框每次键入重新 JSON.parse
+let resumeBusy = false; // 恢复询问弹窗挂起中（v0.6.5：防连点堆叠多个弹窗/多开连接）
+const openingHosts = new Set(); // v0.6.7：openTerminal 进行中的主机（await 暂留查询期间防双击双开标签）
+// 按键热路径复用同一个编码器，不为每次输入分配新 TextEncoder
+const ENCODER = new TextEncoder();
 
 const ERROR_TEXT = {
   AUTH_FAILED: '认证失败：SSH 用户名或密码/私钥不正确',
@@ -36,19 +41,31 @@ export function destroy() {
   for (const [, t] of tabs) closeTab(t, true);
   tabs.clear();
   activeKey = null;
+  hostCache = [];
 }
 
 // ---------- 侧栏 ----------
 function buildSidebar() {
   const sidebar = el('div', { class: 'term-sidebar' });
+  // v0.6.5：搜索防抖——每键全量重建主机/命令列表在数据多时明显卡顿（keyword 即时更新，渲染合并）
+  const hostSearch = el('input', {
+    class: 'inp', placeholder: '搜索主机…', style: { margin: '0 10px 6px', width: 'calc(100% - 20px)' },
+  });
+  hostSearch.addEventListener('input', debounce(
+    () => renderHostList(hostSearch.value.trim().toLowerCase()), 250));
+  const cmdSearchInput = el('input', {
+    class: 'inp', placeholder: '搜索命令…', style: { margin: '0 10px 6px', width: 'calc(100% - 20px)' },
+  });
+  const renderCmdListDebounced = debounce(() => renderCmdList(), 250);
+  cmdSearchInput.addEventListener('input', () => {
+    cmdSearch = cmdSearchInput.value.trim().toLowerCase();
+    renderCmdListDebounced();
+  });
   sidebar.append(
     el('div', { class: 'section' },
       el('div', { class: 'sec-title' }, '主机',
         el('span', { class: 'hint' }, '点击连接')),
-      el('input', {
-        class: 'inp', placeholder: '搜索主机…', style: { margin: '0 10px 6px', width: 'calc(100% - 20px)' },
-        oninput: e => { renderHostList(e.target.value.trim().toLowerCase()); },
-      }),
+      hostSearch,
       el('div', { class: 'host-list', id: 'host-list' }),
     ),
     el('div', { class: 'cmd-palette section' },
@@ -61,10 +78,7 @@ function buildSidebar() {
             onchange: e => { execAfterInsert = e.target.checked; },
           }),
           '插入并执行')),
-      el('input', {
-        class: 'inp', placeholder: '搜索命令…', style: { margin: '0 10px 6px', width: 'calc(100% - 20px)' },
-        oninput: e => { cmdSearch = e.target.value.trim().toLowerCase(); renderCmdList(); },
-      }),
+      cmdSearchInput,
       el('div', { class: 'cmd-list', id: 'cmd-list' }),
     ),
   );
@@ -73,8 +87,7 @@ function buildSidebar() {
 
 async function loadHosts() {
   try {
-    const hosts = await get('/api/hosts');
-    root.dataset.hosts = JSON.stringify(hosts);
+    hostCache = await get('/api/hosts');
     renderHostList('');
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -82,8 +95,7 @@ async function loadHosts() {
 function renderHostList(filter) {
   const box = document.getElementById('host-list');
   if (!box) return;
-  let hosts = [];
-  try { hosts = JSON.parse(root.dataset.hosts || '[]'); } catch { /* */ }
+  const hosts = hostCache;
   box.replaceChildren();
   const groups = new Map();
   for (const h of hosts) {
@@ -120,7 +132,7 @@ function renderCmdList() {
   if (!box) return;
   box.replaceChildren();
   const list = cmdList.filter(c =>
-    !cmdSearch || `${c.name} ${c.content}`.toLowerCase().includes(cmdSearch));
+    !cmdSearch || `${c.name} ${c.content} ${c.tags || ''}`.toLowerCase().includes(cmdSearch));
   for (const c of list) {
     box.append(el('div', {
       class: 'cmd-item',
@@ -188,7 +200,23 @@ function useCommand(c) {
 
 function sendText(tab, text) {
   if (!tab.ws || tab.ws.readyState !== 1) return toast('连接已断开', 'warn');
-  tab.ws.send(new TextEncoder().encode(text));
+  wsSendText(tab.ws, text);
+}
+
+// 分块发送（v0.5.2）：大段粘贴若一次性发送会超过服务端 WS 帧上限（1009 断连），
+// 按 4KB 码元切块；边界若落在代理对前半则让出一码元，避免产生非法 UTF-8
+function wsSendText(ws, text) {
+  const CHUNK = 4096;
+  let i = 0;
+  while (i < text.length) {
+    let end = Math.min(i + CHUNK, text.length);
+    if (end < text.length) {
+      const c = text.charCodeAt(end - 1);
+      if (c >= 0xD800 && c <= 0xDBFF) end--;
+    }
+    ws.send(ENCODER.encode(text.slice(i, end)));
+    i = end;
+  }
 }
 
 // ---------- 终端主区 ----------
@@ -206,18 +234,34 @@ async function openTerminal(host) {
   for (const [k, t] of tabs) {
     if (t.hostId === host.id) { activateTab(k); return; }
   }
-  // F9.3：有可恢复的暂留会话时先询问
-  let resumeId = null;
+  if (resumeBusy) return; // 已有恢复询问弹窗挂起：忽略重复点击（v0.6.5）
+  // v0.6.7：await 暂留查询期间 tabs 里还没有该主机，快速双击原先会开出两个标签/两条 SSH
+  // 连接；进行中登记，finally 移除
+  if (openingHosts.has(host.id)) return;
+  openingHosts.add(host.id);
   try {
-    const data = await get('/api/sessions/parked');
-    const mine = (data.items || []).filter(s => s.hostId === host.id);
-    if (mine.length) resumeId = await askResume(mine[0], host);
-  } catch { /* 查询失败按新会话处理 */ }
-  if (resumeId === undefined) return; // modal 异常关闭
-  createTab(host, resumeId);
+    // F9.3：有可恢复的暂留会话时先询问（多个时取最新的——旧的可去设置页逐个终止）
+    let resumeId = null;
+    try {
+      const data = await get('/api/sessions/parked');
+      const mine = (data.items || []).filter(s => s.hostId === host.id);
+      if (mine.length) {
+        const latest = [...mine].sort((a, b) =>
+          String(b.startedAt || '').localeCompare(String(a.startedAt || '')))[0];
+        resumeBusy = true;
+        try { resumeId = await askResume(latest, host, mine.length); } finally { resumeBusy = false; }
+      }
+    } catch { /* 查询失败按新会话处理 */ }
+    if (resumeId === undefined) return; // modal 异常关闭（遮罩/×/ESC）= 取消，不新建连接
+    createTab(host, resumeId);
+  } finally {
+    openingHosts.delete(host.id);
+  }
 }
 
-function askResume(parked, host) {
+function askResume(parked, host, total) {
+  // 返回值约定：parked.id=恢复；null=新建会话；undefined=取消（v0.6.5 修复：
+  // 原先 onClose 也 resolve null，导致"取消"被当成"新建"，直接开出一条新 SSH 连接）
   return new Promise(resolve => {
     let decided = false; // m.close() 会触发 onClose，避免覆盖按钮的选择
     const decide = v => { if (!decided) { decided = true; resolve(v); } };
@@ -225,26 +269,29 @@ function askResume(parked, host) {
       title: '发现可恢复的会话',
       body: el('div', {},
         el('p', { style: { margin: '0 0 6px' } },
-          `主机「${esc(host.name)}」有一个暂留中的会话（开始于 ${fmtTime(parked.startedAt)}）。`),
+          `主机「${host.name}」有 ${total > 1 ? `${total} 个暂留会话，以下为最近一个（其余可在设置页终止）` : '一个暂留中的会话'}（开始于 ${fmtTime(parked.startedAt)}）。`),
         el('p', { class: 'hint', style: { margin: 0 } },
           '恢复可继续远端现场；恢复后的完整输出（含断开期间）可在审计页回放。')),
       footer: [
         el('button', { class: 'btn', onclick: () => { decide(null); m.close(); } }, '新建会话'),
         el('button', { class: 'btn btn-primary', onclick: () => { decide(parked.id); m.close(); } }, '恢复会话'),
       ],
-      onClose: () => decide(null),
+      onClose: () => decide(undefined),
     });
   });
 }
 
 function createTab(host, resumeId) {
+  // v0.6.8：await 暂留询问期间视图可能已被切换/销毁（弹窗挂在不随视图清理的 #modal-root），
+  // 此时 term-area 已不在文档中——原先直接 NPE 式抛错，连接静默失败
+  const area = document.getElementById('term-area');
+  if (!area) return;
   const key = `h${host.id}-${Date.now()}`;
   const pane = el('div', { class: 'term-pane', style: { display: 'none' } });
   const toolbar = buildToolbar();
   const infobar = el('div', { class: 'term-info hidden' });
   const termHost = el('div', { class: 'term-host' });
   pane.append(toolbar, infobar, termHost);
-  const area = document.getElementById('term-area');
   area.replaceChildren(pane);
 
   const term = new window.Terminal({
@@ -287,7 +334,7 @@ function createTab(host, resumeId) {
   tab.ro.observe(termHost);
 
   term.onData(d => {
-    if (tab.ws && tab.ws.readyState === 1) tab.ws.send(new TextEncoder().encode(d));
+    if (tab.ws && tab.ws.readyState === 1) wsSendText(tab.ws, d);
   });
 
   // F14.1：Ctrl+F 唤起搜索
@@ -394,11 +441,14 @@ function connectWs(tab, host, resumeId) {
   let url = `${proto}//${location.host}/ws/terminal?hostId=${host.id}&cols=${cols}&rows=${rows}`;
   if (resumeId) url += `&resumeSessionId=${resumeId}`;
   const ws = new WebSocket(url);
+  // v0.6.1：重连前清残留心跳（旧 socket 的 onclose 因守卫不再代清，防止定时器叠加）
+  if (tab.pingTimer) { clearInterval(tab.pingTimer); tab.pingTimer = null; }
   tab.ws = ws;
   tab.closed = false;
   ws.binaryType = 'arraybuffer';
 
   ws.onmessage = ev => {
+    if (ws !== tab.ws) return; // v0.6.1：旧连接的迟到事件一律忽略（重连后新连接接管）
     if (typeof ev.data === 'string') {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
@@ -406,7 +456,9 @@ function connectWs(tab, host, resumeId) {
         markConnected(tab, msg.sessionId, msg.recording);
         hideOverlay(tab);
         tab.term.focus();
-        tab.term.writeln(`\x1b[90m── 已连接 ${host.sshUsername}@${host.hostname}:${host.port} · 指纹 ${msg.fingerprint || '?'} · ${msg.recording ? '会话录制中' : '本主机未开启录制'} ──\x1b[0m`);
+        // v0.6.11：主机名/SSH用户名/指纹是宿主可控字段，写入终端前剥离转义与控制字符
+        // （含恶意序列的"主机名"可清屏、伪造提示符或发 OSC 52 剪贴板请求）
+        tab.term.writeln(`\x1b[90m── 已连接 ${stripAnsi(host.sshUsername)}@${stripAnsi(host.hostname)}:${host.port} · 指纹 ${stripAnsi(msg.fingerprint || '?')} · ${msg.recording ? '会话录制中' : '本主机未开启录制'} ──\x1b[0m`);
       } else if (msg.type === 'attached') {
         // F9.3：暂留会话已恢复（不做输出回填）
         markConnected(tab, msg.sessionId, msg.recording);
@@ -436,6 +488,9 @@ function connectWs(tab, host, resumeId) {
   };
 
   ws.onclose = () => {
+    // v0.6.1：旧连接的 onclose 不得触碰新连接——否则会清掉新连接的心跳定时器、
+    // 在已恢复的终端上盖出假"连接已断开"遮罩
+    if (ws !== tab.ws) return;
     if (tab.pingTimer) { clearInterval(tab.pingTimer); tab.pingTimer = null; }
     if (!tab.closed) {
       // F9：异常断开（网络/刷新/切页）——服务端已暂留，可恢复
@@ -502,8 +557,7 @@ function showOverlay(tab, text, mode) {
     action = el('button', {
       class: 'btn btn-primary',
       onclick: () => {
-        const hosts = JSON.parse(root.dataset.hosts || '[]');
-        const host = hosts.find(h => h.id === tab.hostId);
+        const host = hostCache.find(h => h.id === tab.hostId);
         if (host) { tab.term.reset(); connectWs(tab, host, null); }
       },
     }, '重新连接');

@@ -7,10 +7,17 @@ import org.hibernate.type.SqlTypes;
 import java.time.Instant;
 
 @Entity
-@Table(name = "batch_tasks")
+@Table(name = "batch_tasks", indexes = {
+        @Index(name = "idx_bt_user_created", columnList = "user_id, created_at"),
+        @Index(name = "idx_bt_status_created", columnList = "status, created_at"),
+        // v0.6.8：仪表盘最近任务 Top5（order by created_at desc）与 7 天趋势（created_at > now-7d）
+        // 走裸 created_at，无 userId/status 前缀可用，此前全表扫描
+        @Index(name = "idx_bt_created", columnList = "created_at")
+})
 public class BatchTaskEntity {
 
-    public enum Status { RUNNING, FINISHED, PARTIAL, REJECTED }
+    /** v0.8（F12）：CANCELLED = 属主/ADMIN 取消——存在任一被取消的结果行即整任务判取消 */
+    public enum Status { RUNNING, FINISHED, PARTIAL, REJECTED, CANCELLED }
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -58,6 +65,15 @@ public class BatchTaskEntity {
     @Column(name = "finished_at")
     private Instant finishedAt;
 
+    /** v0.8（F12）：取消请求标志。运行期真值在 BatchService 内存集合，落库供详情展示与调试 */
+    @Column(name = "cancel_requested", nullable = false,
+            columnDefinition = "boolean default false")
+    private boolean cancelRequested = false;
+
+    /** v0.8（F12）：被取消的结果行数（收尾时聚合，不计入 failedCount） */
+    @Column(name = "cancelled_count", nullable = false, columnDefinition = "integer default 0")
+    private int cancelledCount = 0;
+
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
     public String getCommandText() { return commandText; }
@@ -86,4 +102,8 @@ public class BatchTaskEntity {
     public void setCreatedAt(Instant v) { this.createdAt = v; }
     public Instant getFinishedAt() { return finishedAt; }
     public void setFinishedAt(Instant v) { this.finishedAt = v; }
+    public boolean isCancelRequested() { return cancelRequested; }
+    public void setCancelRequested(boolean v) { this.cancelRequested = v; }
+    public int getCancelledCount() { return cancelledCount; }
+    public void setCancelledCount(int v) { this.cancelledCount = v; }
 }

@@ -23,6 +23,18 @@ spring:
       hibernate.jdbc.time_zone: UTC
   jackson:
     default-property-inclusion: non_null
+  task:
+    scheduling:
+      pool:
+        size: 4 # @Scheduled 共 4 处（终端超时巡检 15s/连接池清扫 30s/批量清理/保留期清理）。
+                # v0.6.1 提到 2 仍不够：两个 fixedDelay 巡检常态占线程，长清理会推迟终端巡检；
+                # v0.6.3 对齐任务数取 4
+  servlet:
+    multipart:
+      # F7.2 上传单文件上限：容器层放宽到略高于 webshell.sftp.upload-limit-mb，
+      # 超限由业务层以 413 语义化拒绝（而非容器 500）
+      max-file-size: 510MB
+      max-request-size: 520MB
 
 management:
   endpoints:
@@ -43,6 +55,14 @@ webshell:
     heartbeat-timeout-sec: 60 # F3.5 服务端心跳超时
     ssh-keepalive-sec: 30
     park-min: 5               # F9 会话暂留（分钟）：WS 断开后可恢复窗口；0 = 关闭
+    max-parked-per-user: 5    # v0.6.2 每用户最大暂留会话数（每个占 1 条 SSH 通道），超限踢除最旧；0 = 不限
+    ws-max-message-kb: 256    # v0.5.2 WS 单帧缓冲上限：终端粘贴大段脚本不再 1009 断连
+    ws-send-timeout-ms: 5000  # v0.6.9 发送时限：慢客户端时输出帧排队，超时即断开（防泵线程僵死）；0 = 关闭
+    ws-send-buffer-kb: 512    # v0.6.9 待发帧缓冲上限（KB），超限断开会话
+    max-recording-mb: 256     # v0.6.9 单会话录像大小上限（MB，按字符近似），超限静默截断；0 = 不限
+  ssh:                        # v0.5.2 SSH 建连参数：握手整体有界，防僵死服务器挂死线程
+    tcp-connect-timeout-ms: 10000
+    handshake-timeout-sec: 20 # banner/kex/认证整体读超时；认证成功后恢复阻塞读（靠 keepalive）
   target-guard:               # S5 目标地址防护
     mode: blacklist           # blacklist | whitelist
     allow-loopback: false     # 仅本机联调时可开启
@@ -56,6 +76,43 @@ webshell:
     output-limit-bytes: 1048576
     per-user-running: 3
     retention-days: 90
+    max-command-chars: 65536  # v0.6.7 单任务命令文本（渲染后）字符上限；0 = 不限制
+  retention:                  # 数据保留清理（每日 04:15，与批量清理 03:30 错开）
+    session-days: 90          # 已结束终端会话及其录制文件保留天数；0 = 永久保留
+    audit-log-days: 0         # 审计操作日志保留天数；0 = 永久保留（合规默认）
+  sftp:                       # F7.2 文件传输限额
+    upload-limit-mb: 500
+    download-limit-mb: 500
+    max-list-entries: 2000
+  ssh-pool:                   # v0.4 SSH 连接复用池（批量 exec 与 SFTP 的空闲连接缓存）
+    enabled: true             # false = 回到每次操作新建连接（v0.3.x 行为）
+    max-idle-per-host: 3      # 单主机空闲连接上限
+    max-total-idle: 32        # 全局空闲连接上限
+    max-idle-sec: 120         # 空闲保留秒数；0 = 禁用复用
+  hosts:                      # F10 主机批量操作
+    max-import-rows: 500      # 单次 CSV 导入数据行上限
+    check-concurrency: 10     # 批量连通性巡检并发上限
+    check-batch-limit: 100    # 单次批量巡检主机数上限
+  security:                   # v0.6.8 账号时效复核
+    account-check-sec: 30     # 逐请求核对 enabled/role/凭证纪元的缓存 TTL（秒）；
+                              # 停用/降权/改密路径主动逐出缓存（立即踢旧会话），此值为兜底；0 = 关闭复核
+    login-max-fails-per-ip: 30 # v0.6.10 同一来源 IP 10 分钟窗口内登录失败锁定阈值（跨用户名累计，
+                              # 防单 IP 低频遍历用户名）；0 = 关闭 IP 维度
+    trusted-proxies: ""       # v0.6.10 可信代理列表（精确 IP 或 IPv4 CIDR，逗号分隔）。仅当 TCP 对端
+                              # 命中时才采信 X-Forwarded-For（最左段客户端可伪造）；为空则一律用直连地址
+    login-fail-delay-ms: 500  # v0.6.11 登录失败（密码错/验证码错）响应前的固定延迟（毫秒）；
+                              # 抬高在线爆破与恶意按用户名锁定的攻击时间成本；0 = 关闭
+    max-json-body-bytes: 1048576 # v0.7.1 application/json 请求体服务端上限（字节）：声明超限直接 413，
+                              # chunked 超限读流时截断（防匿名端点被超大 JSON 全量缓冲压堆）；
+                              # multipart 不受此限（已有容器层 max-request-size）；0 = 关闭
+  commands:                   # v0.6.8 命令库输入边界
+    max-content-chars: 65536  # 命令内容字符上限（name/tags/remark 与列宽一致固定校验）；0 = 不限制
+  webhook:                    # v0.7 批量任务完成通知（F11）：收尾后 POST 事件 JSON 到接收端
+    url: ""                   # 接收端 URL；空 = 关闭。仅服务端配置，无 Web 修改入口（防 SSRF）
+    secret: ""                # HMAC-SHA256 签名密钥；配置后请求带 X-Webshell-Signature 头，空 = 不签名
+    timeout-ms: 5000          # 连接与响应整体超时（毫秒）
+    retries: 2                # v0.7.1 投递失败（非 2xx/IO 异常）后的重试次数；0 = 不重试（v0.7.0 行为）
+    retry-backoff-ms: 5000    # v0.7.1 每次重试前的固定退避（毫秒）；全部失败仍仅记日志，不影响任务状态
 
 logging:
   level:

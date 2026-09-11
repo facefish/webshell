@@ -11,6 +11,7 @@ import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.AbstractWebSocketHandler;
+import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 import org.webshell.config.AppProperties;
 import org.webshell.domain.HostEntity;
 import org.webshell.domain.TerminalSessionEntity;
@@ -25,6 +26,8 @@ import org.webshell.ssh.TerminalSshHandle;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -62,8 +65,23 @@ public class TerminalManager extends AbstractWebSocketHandler {
 
     // ---------- WebSocket 回调 ----------
 
+    /**
+     * v0.6.9：并发发送保护包装。原先两个输出泵与 pong/close 控制帧都在 synchronized(w)
+     * 上做阻塞发送——客户端卡死（后台标签页节流/网络半开）时泵线程被无限期占住，远端
+     * 持续输出的会话整体僵死。装饰器把跨线程发送排队化：超过发送时限或待发缓冲上限即
+     * 以 SESSION_NOT_RELIABLE 主动关闭，走既有暂留/终止路径。getId() 透传，active 以
+     * ws.getId() 为键的既有逻辑不受影响。ws-send-timeout-ms=0 时关闭保护（回退直发）。
+     */
+    WebSocketSession decorate(WebSocketSession ws) {
+        int timeoutMs = props.getTerminal().getWsSendTimeoutMs();
+        if (timeoutMs <= 0) return ws;
+        return new ConcurrentWebSocketSessionDecorator(ws, timeoutMs,
+                props.getTerminal().getWsSendBufferKb() * 1024);
+    }
+
     @Override
-    public void afterConnectionEstablished(WebSocketSession ws) throws IOException {
+    public void afterConnectionEstablished(WebSocketSession rawWs) throws IOException {
+        WebSocketSession ws = decorate(rawWs);
         AppUserDetails user = (AppUserDetails) ws.getAttributes().get("user");
         Long hostId = (Long) ws.getAttributes().get("hostId");
         Long resumeId = (Long) ws.getAttributes().get("resumeSessionId");
@@ -88,6 +106,8 @@ public class TerminalManager extends AbstractWebSocketHandler {
         try {
             host = hostService.getVisibleHost(hostId, user);
         } catch (Exception e) {
+            // v0.6.2：越权/不存在主机的打开尝试落审计（对齐恢复他人会话的 SESSION_RESUME_DENIED）
+            auditService.log(user, "TERMINAL_DENIED", "尝试打开未授权或不存在的主机 #" + hostId);
             sendErrorAndClose(ws, "HOST_NOT_FOUND", e.getMessage());
             return;
         }
@@ -120,7 +140,8 @@ public class TerminalManager extends AbstractWebSocketHandler {
         if (host.isAllowRecording()) {
             Path castFile = Path.of(props.getDataDir(), "recordings", entity.getId() + ".cast");
             try {
-                recorder = new CastRecorder(castFile, cols, rows);
+                recorder = new CastRecorder(castFile, cols, rows,
+                        props.getTerminal().getMaxRecordingMb() * 1024L * 1024L);
                 entity.setRecordingPath(castFile.toString());
                 entity = sessionRepo.save(entity);
             } catch (Exception e) {
@@ -132,7 +153,9 @@ public class TerminalManager extends AbstractWebSocketHandler {
                 return;
             }
         } else {
-            auditService.log(user, "RECORDING_DISABLED_HOST", "主机 " + host.getName() + " 已关闭录制，会话无录制");
+            // v0.6.10：录制关闭是主机配置事实，会话行 recordingPath 为空已可追溯——
+            // 不再逐次写 RECORDING_DISABLED_HOST 审计（刷屏稀释真正要排查的安全事件）
+            log.info("终端会话 #{} 未录制（主机 {} 已关闭录制）", entity.getId(), host.getName());
         }
 
         TerminalSession session = new TerminalSession(ws, handle, recorder, entity.getId(),
@@ -217,9 +240,15 @@ public class TerminalManager extends AbstractWebSocketHandler {
         }
         String type = node.path("type").asText("");
         switch (type) {
-            case "resize" -> session.resize(
-                    clamp(node.path("cols").asInt(100), 10, 1000),
-                    clamp(node.path("rows").asInt(30), 4, 500));
+            // v0.6.2：resize 失败仅告警——原先 IOException 冒泡到容器会把整条 WS 连接顶掉
+            case "resize" -> {
+                try {
+                    session.resize(clamp(node.path("cols").asInt(100), 10, 1000),
+                            clamp(node.path("rows").asInt(30), 4, 500));
+                } catch (Exception e) {
+                    log.warn("resize 失败（会话 #{}）: {}", session.getSessionId(), e.getMessage());
+                }
+            }
             case "ping" -> session.sendText(Map.of("type", "pong"));
             // F9.4：显式退出（关闭按钮）立即终止，不暂留
             case "exit" -> closeSession(ws, "CLIENT_CLOSED");
@@ -247,9 +276,33 @@ public class TerminalManager extends AbstractWebSocketHandler {
 
     // ---------- 暂留 / 终止 ----------
 
+    /**
+     * v0.6.2：每用户暂留上限（max-parked-per-user，0 = 不限制）。每个暂留会话持续占用
+     * 1 条 SSH shell 与泵线程，反复断连可在暂留窗口内堆积；满员时按 parkedAtMs 最旧
+     * 优先踢除（正常落库终态 PARK_EVICTED），再放入新暂留。
+     */
+    private void evictParkedOverLimit(Long userId) {
+        int max = props.getTerminal().getMaxParkedPerUser();
+        if (max <= 0) return;
+        while (true) {
+            TerminalSession oldest = null;
+            int mine = 0;
+            for (TerminalSession s : parked.values()) {
+                if (!userId.equals(s.getUserId())) continue;
+                mine++;
+                if (oldest == null || s.getParkedAtMs() < oldest.getParkedAtMs()) oldest = s;
+            }
+            if (mine < max || oldest == null) return;
+            log.info("用户 {} 暂留会话数达上限 {}，踢除最旧的会话 #{}", userId, max, oldest.getSessionId());
+            removeParked(oldest.getSessionId(), "PARK_EVICTED");
+        }
+    }
+
     private void park(TerminalSession session, int parkMin) {
+        evictParkedOverLimit(session.getUserId()); // v0.6.2：每用户暂留上限，满员时踢除最旧
         long until = System.currentTimeMillis() + parkMin * 60_000L;
         session.setParkedUntilMs(until);
+        session.setParkedAtMs(System.currentTimeMillis());
         session.detach(); // 会向旧连接发送 WS close
         parked.put(session.getSessionId(), session);
         try {
@@ -277,16 +330,61 @@ public class TerminalManager extends AbstractWebSocketHandler {
         finalizeSession(session, reason);
     }
 
-    /** F9：终止一个暂留中的会话（属主或 ADMIN） */
+    /**
+     * F9：终止一个暂留中的会话（属主或 ADMIN）。
+     * v0.6.6：终结权以原子 remove 判定——get 仅用于属主校验，get→remove 间隙若被
+     * 恢复（tryResume）/清扫并发抢走（remove 落空），不得再触碰该会话；原先无条件
+     * finalize 会误杀刚恢复进 active 的终端，并把在用会话落库为 CLOSED。
+     */
     public boolean closeParked(long sessionId, AppUserDetails user) {
         TerminalSession session = parked.get(sessionId);
         if (session == null) return false;
         if (!user.getId().equals(session.getUserId()) && !user.isAdmin()) {
             throw new IllegalArgumentException("无权操作该会话");
         }
-        parked.remove(sessionId);
-        finalizeSession(session, "CLIENT_CLOSED");
+        return finalizeIfStillParked(sessionId, session, "CLIENT_CLOSED");
+    }
+
+    /** 原子「仍在暂留中才终结」：仅当本次调用赢得 parked.remove（拿走会话所有权）才关闭。包级供测试。 */
+    boolean finalizeIfStillParked(Long sessionId, TerminalSession expected, String reason) {
+        if (parked.remove(sessionId) != expected) return false;
+        finalizeSession(expected, reason);
         return true;
+    }
+
+    /** 测试观测：暂留会话表（勿修改）。包级供测试。 */
+    Map<Long, TerminalSession> parkedForTest() {
+        return parked;
+    }
+
+    /** 测试观测：在线会话表（勿修改）。包级供测试。 */
+    Map<String, TerminalSession> activeForTest() {
+        return active;
+    }
+
+    /**
+     * v0.6.9：账号停用/降权/改密后强制下线该用户的全部在线终端与暂留会话。
+     * AccountCheckFilter 只能踢 HTTP 请求；已建立的 WS 连接不经过它，且客户端 30s ping
+     * 与远端持续输出会不断刷新心跳/空闲时间戳，超时永不触发——被停用账号的交互式
+     * shell 可无限存活。本方法与 accountCheck.evict 同点位调用（变更后同步生效）。
+     *
+     * @return 实际终结的会话数
+     */
+    public int terminateUserSessions(Long userId, String reason) {
+        int n = 0;
+        for (Map.Entry<String, TerminalSession> e : active.entrySet()) {
+            if (!userId.equals(e.getValue().getUserId())) continue;
+            if (closeSessionById(e.getKey(), reason) != null) n++;
+        }
+        List<Long> parkedIds = new ArrayList<>();
+        for (TerminalSession s : parked.values()) {
+            if (userId.equals(s.getUserId())) parkedIds.add(s.getSessionId());
+        }
+        for (Long id : parkedIds) {
+            if (removeParked(id, reason) != null) n++;
+        }
+        if (n > 0) log.info("用户 {} 的 {} 个终端会话被强制下线: {}", userId, n, reason);
+        return n;
     }
 
     private void finishEntity(Long id, String reason) {
@@ -305,12 +403,10 @@ public class TerminalManager extends AbstractWebSocketHandler {
 
     private void sendErrorAndClose(WebSocketSession ws, String code, String message) {
         try {
-            synchronized (ws) {
-                if (ws.isOpen()) {
-                    ws.sendMessage(new TextMessage(MAPPER.writeValueAsString(
-                            Map.of("type", "error", "code", code, "message", message == null ? "" : message))));
-                    ws.close(CloseStatus.NORMAL);
-                }
+            if (ws.isOpen()) {
+                ws.sendMessage(new TextMessage(MAPPER.writeValueAsString(
+                        Map.of("type", "error", "code", code, "message", message == null ? "" : message))));
+                ws.close(CloseStatus.NORMAL);
             }
         } catch (Exception ignore) {}
     }
@@ -355,16 +451,19 @@ public class TerminalManager extends AbstractWebSocketHandler {
         });
     }
 
-    private void closeSessionById(String wsId, String reason) {
+    /** v0.6.9：返回被终结的会话（已并发移除时 null），供 terminateUserSessions 计数 */
+    private TerminalSession closeSessionById(String wsId, String reason) {
         TerminalSession session = active.remove(wsId);
-        if (session == null) return;
+        if (session == null) return null;
         finalizeSession(session, reason);
+        return session;
     }
 
-    private void removeParked(Long id, String reason) {
+    private TerminalSession removeParked(Long id, String reason) {
         TerminalSession session = parked.remove(id);
-        if (session == null) return;
+        if (session == null) return null;
         finalizeSession(session, reason);
+        return session;
     }
 
     /** 应用关闭时断开全部终端（资源成对释放，见 NFR） */
